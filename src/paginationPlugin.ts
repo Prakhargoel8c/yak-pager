@@ -89,12 +89,36 @@ function unionRange(
 /** "pretext" reads only the blocks Pretext can't model from the DOM; "dom" reads every block. */
 export type MeasurerKind = "dom" | "pretext"
 
+/**
+ * The text an open composition is editing: the text nodes touching the cursor. ProseMirror keeps one view over the
+ * node being composed, so a gap that appears or disappears inside it is not drawn until the composition ends.
+ */
+function composingRange(state: EditorState): { from: number; to: number } | null {
+  const { $from } = state.selection
+  if (!$from.parent.inlineContent) return null
+  const before = $from.textOffset > 0 ? null : $from.nodeBefore
+  const at = $from.textOffset > 0 ? $from.parent.child($from.index()) : $from.nodeAfter
+  const start = $from.pos - $from.textOffset
+  const from = before?.isText ? start - before.nodeSize : start
+  const to = at?.isText ? start + at.nodeSize : start
+  return from < to ? { from, to } : null
+}
+
+/** Whether the two layouts put different breaks strictly inside `range`; a break at either end sits outside the text. */
+function breaksDifferInside(was: number[], next: number[], range: { from: number; to: number }): boolean {
+  const inside = (list: number[]) => list.filter((pos) => pos > range.from && pos < range.to)
+  const [a, b] = [inside(was), inside(next)]
+  return a.length !== b.length || a.some((pos, i) => pos !== b[i])
+}
+
 export function paginationPlugin(
   options: {
     onReflow?: (report: ReflowReport) => void
     measurer?: MeasurerKind
     /** How the app's inline atoms are drawn, by node name; an atom not listed sends its block to the DOM measurer. */
     inlineAtoms?: InlineAtoms
+    /** A pass kept the previous layout because a break would have moved inside the text being composed. */
+    onHold?: (breakPositions: number[]) => void
   } = {}
 ) {
   // Element i is created once and re-inserted forever after; a break between two rows takes a <tr> from the row pool.
@@ -147,6 +171,10 @@ export function paginationPlugin(
 
         const dirty = unionRange(remapRange(prev.dirty, tr), touchedRange(tr))
         let next: PaginationState = { ...prev, decos: prev.decos.map(tr.mapping, tr.doc), dirty }
+        // Until the next pass (at once, or after a held composition) the layout's breaks follow their gaps.
+        if (tr.docChanged && prev.layout.breaks.length > 0) {
+          next.layout = { ...prev.layout, breaks: prev.layout.breaks.map((b) => ({ ...b, pos: tr.mapping.map(b.pos, -1) })) }
+        }
 
         const meta = tr.getMeta(paginationKey) as LayoutMeta | undefined
         if (meta && meta.type === "layout") {
@@ -188,6 +216,7 @@ export function paginationPlugin(
       let pendingFull = false
       let destroyed = false
       let passCount = 0
+      let held = false
 
       const schedule = (full = false) => {
         if (destroyed) return
@@ -220,6 +249,16 @@ export function paginationPlugin(
         const { layout } = result
 
         const was = paginationKey.getState(view.state)!.decos.find().map((d) => d.from).sort((a, b) => a - b)
+        // An input method is composing: a break that moves inside the composed text would lose its gap until the
+        // composition ends. Keep the previous layout (the state stays dirty) and lay out again when it ends.
+        const composing = view.composing ? composingRange(view.state) : null
+        if (composing && breaksDifferInside(was, layout.breaks.map((b) => b.pos), composing)) {
+          held = true
+          if (full) pendingFull = true
+          options.onHold?.(layout.breaks.map((b) => b.pos))
+          return
+        }
+        held = false
         reflowAudit.begin()
         const t2 = performance.now()
         const applyCalls = startMeter()
@@ -256,6 +295,15 @@ export function paginationPlugin(
 
       schedule()
 
+      // ProseMirror settles the composition a moment after the event: wait for it, then run the pass that was held.
+      const COMPOSITION_SETTLE_MS = 40
+      const onCompositionEnd = () => {
+        setTimeout(() => {
+          if (held) schedule()
+        }, COMPOSITION_SETTLE_MS)
+      }
+      view.dom.addEventListener("compositionend", onCompositionEnd)
+
       return {
         update() {
           const s = paginationKey.getState(view.state)!
@@ -263,6 +311,7 @@ export function paginationPlugin(
         },
         destroy() {
           destroyed = true
+          view.dom.removeEventListener("compositionend", onCompositionEnd)
           reflowAudit.disconnect()
           audit = null
           for (const el of [...pool.values(), ...rowPool.values()]) el.remove()

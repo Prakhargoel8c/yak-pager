@@ -116,6 +116,8 @@ const install = (page) =>
         inGap: !!anchorEl?.closest(".page-gap"),
         focus: view.hasFocus() && document.activeElement === view.dom && document.hasFocus(),
         composing: view.composing,
+        holds: window.__pager.holds.length,
+        dirty: window.__pager.key.getState(view.state).dirty != null,
         pass: reflows.at(-1)?.pass ?? 0,
         html: el.innerHTML,
         newWrappers: fresh.filter((n) => n.nodeType === 1).length,
@@ -448,9 +450,10 @@ const scenario2 = async (sample) => {
     const gapErrs = []
     let composed = ""
     let movedAt = -1
-    let side = ""
+    let heldAt = -1
     let prev = st.s
     const brk0 = prev.brk
+    const holds0 = prev.holds
     const rebuilt = { wrappers: 0, texts: 0, caretSwaps: 0 }
     for (let i = 0; i < chars.length; i++) {
       composed += chars[i]
@@ -459,18 +462,18 @@ const scenario2 = async (sample) => {
       const cur = await snap(page)
       check(cur, { pos: at + composed.length, text: base.slice(0, at) + composed + base.slice(at), composing: true }, prev, `composition step ${i + 1} (${JSON.stringify(composed)})`, errs, gapErrs)
       const mapped = brk0 > at ? brk0 + composed.length : brk0
-      if (movedAt < 0 && cur.brk !== mapped) {
-        movedAt = i + 1
-        side = cur.brk != null && cur.brk <= at ? "before" : "after"
-      }
+      if (movedAt < 0 && cur.brk !== mapped) movedAt = i + 1
+      if (heldAt < 0 && cur.holds > holds0) heldAt = i + 1
       rebuilt.wrappers += cur.newWrappers
       rebuilt.texts += cur.newTexts
       if (i > 0 && !cur.caretKept) rebuilt.caretSwaps++
       prev = cur
-      if (movedAt > 0 && i + 1 >= movedAt + 3) break
+      if (heldAt > 0 && i + 1 >= heldAt + 3) break
     }
-    ok(movedAt > 0, "the break moved while the composition was open", movedAt > 0 ? `at step ${movedAt}, the gap now ${side} the composed text` : `break stayed at ${prev.brk}`)
+    ok(heldAt > 0, "a pass wanted to move the break into the composed text and was held", heldAt > 0 ? `from step ${heldAt}, ${prev.holds - holds0} pass(es) held` : "no pass was held")
+    ok(movedAt < 0, "the break stayed where it was while the composition was open", movedAt > 0 ? `moved at step ${movedAt}` : `break at ${prev.brk}`)
     const steps = composed.length
+    const kept = composed.length
     if (v.end === "commit") {
       await cdp.send("Input.insertText", { text: composed })
     } else {
@@ -480,6 +483,12 @@ const scenario2 = async (sample) => {
     await sleep(400)
     const done = await snap(page)
     check(done, { pos: at + composed.length, text: base.slice(0, at) + composed + base.slice(at), composing: false }, prev, v.end, errs, gapErrs)
+    if (v.end === "commit") {
+      const mappedEnd = brk0 > at ? brk0 + kept : brk0
+      ok(done.brk !== mappedEnd && done.dirty === false, "the held pass ran when the composition ended: the break moved", `break ${mappedEnd} → ${done.brk}`)
+    } else {
+      ok(done.brk === brk0 && done.dirty === false, "after the cancel the break is back where it started", `break ${brk0} → ${done.brk}`)
+    }
     ok(gapErrs.length === 0, "the break's gap element stayed in the DOM, at the break, on every composition step", gapErrs.length ? `${gapErrs.length} steps failed; first: ${gapErrs[0].label}, break ${gapErrs[0].brk[0]} → ${gapErrs[0].brk[1]}: ${gapErrs[0].bad.join("; ")}; last: ${gapErrs.at(-1).label}` : "")
     ok(errs.length === 0, `text, cursor, DOM selection, focus and view.composing held on every composition step and after the ${v.end}`, errs.length ? `${errs.length} failed` : `${steps} code units composed`)
     for (const e of errs.slice(0, 3)) {
@@ -491,7 +500,7 @@ const scenario2 = async (sample) => {
     // Chrome dispatches compositionend with isTrusted=false, in a bare textarea too, so it is counted regardless.
     const count = (type) => events.filter((e) => e.type === type && (e.trusted || type === "compositionend") && e.inEditor).length
     if (process.env.EVENTS) for (const e of events.filter((e) => e.type !== "keydown")) info(`${e.type} ${e.detail} ${JSON.stringify(e.data)} composing=${e.composing} trusted=${e.trusted} inEditor=${e.inEditor}`)
-    ok(count("compositionstart") === 1 && count("compositionend") === 1 && count("compositionupdate") >= movedAt, "one compositionstart and one compositionend: never aborted or restarted", `start=${count("compositionstart")} update=${count("compositionupdate")} end=${count("compositionend")}`)
+    ok(count("compositionstart") === 1 && count("compositionend") === 1 && count("compositionupdate") >= heldAt, "one compositionstart and one compositionend: never aborted or restarted", `start=${count("compositionstart")} update=${count("compositionupdate")} end=${count("compositionend")}`)
 
     // The cursor is still usable: a real key lands right after the composed text.
     info(`DOM rebuilt in the paragraph while composing: ${rebuilt.wrappers} wrapper elements, ${rebuilt.texts} text nodes; the composing text node was replaced ${rebuilt.caretSwaps}×`)

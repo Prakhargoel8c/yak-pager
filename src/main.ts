@@ -44,6 +44,7 @@ let toolbar: { sync: () => void } | null = null
 
 // The last 200 pass reports, for tests.
 const reflows: ReflowReport[] = []
+const holds: number[][] = []
 const onReflow = (r: ReflowReport) => {
   reflows.push(r)
   if (reflows.length > 200) reflows.shift()
@@ -67,7 +68,7 @@ const view = new EditorView(paperHost, {
       keymap(baseKeymap),
       columnResizing({ View: TableView }),
       tableEditing(),
-      paginationPlugin({ onReflow, measurer, inlineAtoms: demoAtoms }),
+      paginationPlugin({ onReflow, measurer, inlineAtoms: demoAtoms, onHold: (breaks) => holds.push(breaks) }),
       placeholder(),
     ],
   }),
@@ -99,12 +100,15 @@ panel.attach(view)
     layout: Layout
     geometry: PageGeometry
     reflows: ReflowReport[]
+    /** The breaks each held pass wanted: a layout kept back while an input method was composing. */
+    holds: number[][]
     compareWithDom: () => ReturnType<typeof compareWithDom>
   }
 }).__pager = {
   view,
   key: paginationKey,
   reflows,
+  holds,
   get measurer() {
     return paginationKey.getState(view.state)!.measurer
   },
