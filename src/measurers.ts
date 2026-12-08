@@ -9,6 +9,7 @@ import { clearCache } from "@chenglou/pretext"
 import { measureBlock } from "./measure"
 import type { MeasuredBlock } from "./measure"
 import { clearInlineBoxes, editorColumn, measureWithPretext } from "./pretextMeasure"
+import type { InlineAtoms } from "./inlineAtoms"
 import { units } from "./units"
 import type { Unit } from "./units"
 import type { SplitCandidate } from "./solver"
@@ -42,10 +43,10 @@ export function domMeasurer(view: EditorView): Measurer {
 }
 
 /** Reads the editor's column once, so create it per pass, after the geometry is applied. */
-export function pretextMeasurer(view: EditorView): Measurer {
+export function pretextMeasurer(view: EditorView, inlineAtoms: InlineAtoms = {}): Measurer {
   const column = editorColumn(view)
   return {
-    measure: (unit) => measureWithPretext(unit, column),
+    measure: (unit) => measureWithPretext(unit, column, inlineAtoms),
     invalidate() {
       clearCache()
       clearInlineBoxes()
@@ -68,8 +69,8 @@ const sameSplits = (a: SplitCandidate[] | null, b: SplitCandidate[] | null) =>
   (a ?? []).every((s, i) => s.pos === b![i].pos && Math.abs(s.height - b![i].height) < 0.5)
 
 /** Where the two adapters disagree (a height off by 0.5px or more, or different split candidates), for tests/pretext-compare.mjs. */
-export function compareWithDom(view: EditorView): { compared: number; declined: number[]; diffs: MeasureDiff[]; rows: { pos: number; dom: number; pretext: number }[] } {
-  const pretext = pretextMeasurer(view)
+export function compareWithDom(view: EditorView, inlineAtoms: InlineAtoms = {}): { compared: number; declined: number[]; diffs: MeasureDiff[]; rows: { pos: number; dom: number; pretext: number }[] } {
+  const pretext = pretextMeasurer(view, inlineAtoms)
   const dom = domMeasurer(view)
   const diffs: MeasureDiff[] = []
   const rows: { pos: number; dom: number; pretext: number }[] = []

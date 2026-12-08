@@ -14,6 +14,7 @@ import { paginationPlugin, paginationKey, requestFullRecompute, setMeasurer } fr
 import type { MeasurerKind } from "./paginationPlugin"
 import type { ReflowReport } from "./reflowAudit"
 import { compareWithDom } from "./measurers"
+import { demoAtoms } from "./demoAtoms"
 import { typographyCSS } from "./typography"
 import { buildToolbar, insertPageBreak, insertHardBreak } from "./toolbar"
 import { buildPrintPreviewButton } from "./printPreview"
@@ -66,7 +67,7 @@ const view = new EditorView(paperHost, {
       keymap(baseKeymap),
       columnResizing({ View: TableView }),
       tableEditing(),
-      paginationPlugin({ onReflow, measurer }),
+      paginationPlugin({ onReflow, measurer, inlineAtoms: demoAtoms }),
       placeholder(),
     ],
   }),
@@ -113,7 +114,7 @@ panel.attach(view)
   get geometry() {
     return paginationKey.getState(view.state)!.layout.geometry
   },
-  compareWithDom: () => compareWithDom(view),
+  compareWithDom: () => compareWithDom(view, demoAtoms),
 }
 
 function measurerSelect(): HTMLSelectElement {

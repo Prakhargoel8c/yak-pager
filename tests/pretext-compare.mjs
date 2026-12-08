@@ -742,8 +742,10 @@ try {
         if (pages.size > 1) out.cut++
         const k = [...pages][0]
         if (rects.some((r) => r.bottom - origin > starts[k] + geometry.contentH + 0.5)) out.outside++
+        // The font shorthand computes to "" in Chrome, so compare its parts.
+        const sameFont = (x, y) => ["fontSize", "fontFamily", "fontWeight", "fontStyle"].every((k) => x[k] === y[k])
         // A paragraph of only plain text and citations in the block's own font: every line is the block's line height.
-        if ([...block.querySelectorAll(":not([class^=ProseMirror-])")].every((c) => c.classList.contains("citation") && getComputedStyle(c).font === getComputedStyle(block).font)) {
+        if ([...block.querySelectorAll(":not([class^=ProseMirror-])")].every((c) => c.classList.contains("citation") && sameFont(getComputedStyle(c), getComputedStyle(block)))) {
           out.plain++
           const range = document.createRange()
           range.selectNodeContents(block)

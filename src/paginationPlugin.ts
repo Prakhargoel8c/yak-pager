@@ -16,6 +16,7 @@ import { applyGeometry, emptyLayout, geometryOf, makeGapDOM, paintSheets, setGap
 import { breakSite } from "./units"
 import type { Layout } from "./layout"
 import { domMeasurer, pretextMeasurer } from "./measurers"
+import type { InlineAtoms } from "./inlineAtoms"
 import { runPass } from "./pass"
 import type { MeasureCache } from "./pass"
 import { createReflowAudit } from "./reflowAudit"
@@ -89,7 +90,12 @@ function unionRange(
 export type MeasurerKind = "dom" | "pretext"
 
 export function paginationPlugin(
-  options: { onReflow?: (report: ReflowReport) => void; measurer?: MeasurerKind } = {}
+  options: {
+    onReflow?: (report: ReflowReport) => void
+    measurer?: MeasurerKind
+    /** How the app's inline atoms are drawn, by node name; an atom not listed sends its block to the DOM measurer. */
+    inlineAtoms?: InlineAtoms
+  } = {}
 ) {
   // Element i is created once and re-inserted forever after; a break between two rows takes a <tr> from the row pool.
   const pool = new Map<number, HTMLElement>()
@@ -208,7 +214,7 @@ export function paginationPlugin(
         applyGeometry(stack, geometry)
         const measureCalls = startMeter()
         const measurers =
-          state.measurer === "pretext" ? [pretextMeasurer(view), domMeasurer(view)] : [domMeasurer(view)]
+          state.measurer === "pretext" ? [pretextMeasurer(view, options.inlineAtoms), domMeasurer(view)] : [domMeasurer(view)]
         const result = runPass({ doc: view.state.doc, geometry, measurers, dirty: state.dirty, full, cache })
         stopMeter()
         const { layout } = result

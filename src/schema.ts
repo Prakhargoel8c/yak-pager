@@ -157,9 +157,43 @@ const citation = {
   group: "inline",
   inline: true,
   atom: true,
-  attrs: { text: { default: "" } },
-  parseDOM: [{ tag: "span.citation", getAttrs: (dom: string | HTMLElement) => ({ text: (dom as HTMLElement).textContent ?? "" }) }],
-  toDOM: (node: Node): DOMOutputSpec => ["span", { class: "citation", "data-atom": "" }, node.attrs.text],
+  // Its own font, kept on the node: a Yjs round trip drops an atom's marks, so after a reload this is all it has.
+  attrs: {
+    text: { default: "" },
+    selectedCitation: { default: null },
+    fontSize: { default: null },
+    fontFamily: { default: null },
+    bold: { default: false },
+    italic: { default: false },
+  },
+  parseDOM: [
+    {
+      tag: "span.citation",
+      getAttrs: (dom: string | HTMLElement) => {
+        const el = dom as HTMLElement
+        const { fontSize, fontFamily, fontWeight, fontStyle } = el.style
+        return {
+          text: el.textContent ?? "",
+          fontSize: /^[\d.]+px$/.test(fontSize) ? parseFloat(fontSize) : null,
+          fontFamily: fontFamily || null,
+          bold: fontWeight === "bold" || fontWeight === "700",
+          italic: fontStyle === "italic",
+        }
+      },
+    },
+  ],
+  toDOM: (node: Node): DOMOutputSpec => {
+    const { fontSize, fontFamily, bold, italic } = node.attrs
+    const style = [
+      fontSize != null ? `font-size: ${fontSize}px` : "",
+      fontFamily != null ? `font-family: ${fontFamily}` : "",
+      bold ? "font-weight: bold" : "",
+      italic ? "font-style: italic" : "",
+    ].filter(Boolean)
+    const attrs: Record<string, string> = { class: "citation", "data-atom": "" }
+    if (style.length > 0) attrs.style = style.join("; ")
+    return ["span", attrs, node.attrs.selectedCitation ?? node.attrs.text]
+  },
 }
 
 const templateVariable = {

@@ -339,6 +339,27 @@ export function buildFormatDoc(): Node {
     ]),
     p(null, words())
   )
+  // After a reload a citation has no marks: its font is the one kept on the node. A size or family there beats
+  // the marks around it, bold and italic add to them, and the shown text is the selected citation when there is one.
+  const own = (str: string, attrs: Record<string, unknown>, marks: Mark[] = []) => schema.nodes.citation.create({ text: str, ...attrs }, null, marks)
+  children.push(
+    heading(2, "Citations in their own font"),
+    p(null, words(14) + " ", own(longCite, { fontSize: 22, fontFamily: mono }), " " + words(16)),
+    p({ lineHeight: 2 }, words(5) + " ", own("A. Person v. State of Example, (2018) 2 SCC 99", { fontSize: 24, bold: true, italic: true }), " " + words(30)),
+    p(null, words(6) + " ", own(longCite, { fontSize: 12, fontFamily: sans }, [m.strong(), m.size(22)]), " " + words(12)),
+    p(null, words(6) + " ", own("short", { fontFamily: sans, selectedCitation: longCite }, [m.em()]), " " + words(12)),
+    p(null, marked(8, m.size(20)), " ", own(longCite, { bold: true }), " " + words(9)),
+    ul([
+      fontItem({ fontSize: 13, fontFamily: mono }, p(null, words(8) + " ", own(longCite, { fontSize: 20, fontFamily: FONTS.georgia.family }), " " + words(8))),
+      item(
+        p(null, words(4)),
+        schema.nodes.table.create(null, [
+          row(cell(140, p(null, own("A v. B, (2020) 1 SCC 1", { fontSize: 18, bold: true }))), cell(null, p({ lineHeight: 2 }, words(6) + " ", own(longCite, { fontSize: 11, fontFamily: mono, italic: true }), " " + words(8)))),
+        ])
+      ),
+    ]),
+    p(null, words())
+  )
   return schema.nodes.doc.create({ font: "georgia" }, children)
 }
 

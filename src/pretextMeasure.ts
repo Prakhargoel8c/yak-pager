@@ -18,7 +18,8 @@ import type { PreparedRichInline, RichInlineItem, RichInlineLineRange } from "@c
 import type { MeasuredBlock } from "./measure"
 import type { SplitCandidate } from "./solver"
 import { columnWidths, spansWholeGroup, tableColumns } from "./tables"
-import { TABLE, TEXT_FLOW, VARIABLE, blockStyle, cellBlockStyle } from "./typography"
+import type { InlineAtoms } from "./inlineAtoms"
+import { TABLE, TEXT_FLOW, blockStyle, cellBlockStyle } from "./typography"
 import type { BlockStyle } from "./typography"
 import type { Unit } from "./units"
 
@@ -47,8 +48,8 @@ export function clearInlineBoxes(): void {
 }
 
 /** Whether the browser keeps this text on one line at `width`: laid out once in a hidden probe, and cached. */
-function fitsInBrowser(runs: { text: string; font: string; chip: boolean }[], width: number): boolean {
-  const key = `${width}|${runs.map((r) => `${r.font}\u0000${r.chip}\u0000${r.text}`).join("\u0001")}`
+function fitsInBrowser(runs: { text: string; font: string; chipPadX: number | null }[], width: number): boolean {
+  const key = `${width}|${runs.map((r) => `${r.font}\u0000${r.chipPadX}\u0000${r.text}`).join("\u0001")}`
   let fits = edgeFits.get(key)
   if (fits === undefined) {
     const probe = document.createElement("div")
@@ -56,7 +57,7 @@ function fitsInBrowser(runs: { text: string; font: string; chip: boolean }[], wi
     for (const run of runs) {
       const span = document.createElement("span")
       span.style.font = run.font
-      if (run.chip) span.style.cssText += `;display:inline-block;white-space:nowrap;padding:0 ${VARIABLE.padX}px`
+      if (run.chipPadX !== null) span.style.cssText += `;display:inline-block;white-space:nowrap;padding:0 ${run.chipPadX}px`
       span.textContent = run.text
       probe.append(span)
     }
@@ -97,7 +98,7 @@ function lineRanges(prepared: PreparedRichInline, items: RichInlineItem[], width
     let range = loose
     if (loose.width > width - EDGE) {
       const runs = materializeRichInlineLineRange(prepared, loose).fragments
-        .map((f) => ({ text: f.text, font: items[f.itemIndex].font, chip: items[f.itemIndex].break === "never" }))
+        .map((f) => ({ text: f.text, font: items[f.itemIndex].font, chipPadX: items[f.itemIndex].break === "never" ? (items[f.itemIndex].extraWidth ?? 0) / 2 : null }))
         .filter((r) => r.text.length > 0)
       while (runs.length > 0) {
         const last = runs[runs.length - 1]
@@ -163,19 +164,30 @@ function lineHeightOf(boxes: InlineBox[]): number {
 /** `strong` is `font-weight: bolder` in the UA stylesheet. */
 const bolder = (weight: number) => (weight < 600 ? 700 : 900)
 
+interface RunFont {
+  size: number
+  weight: number
+  italic: boolean
+  family: string
+}
+
 /** `fixed`: the element sets its own weight and family, so only size and slant come from the marks around it. */
-function runFont(marks: readonly Mark[], base: BlockStyle, column: Column, fixed = false): { font: string; family: string; size: number } {
-  let size = base.size
-  let weight = base.weight
-  let italic = false
-  let family = column.family
+function marksFont(marks: readonly Mark[], base: BlockStyle, column: Column, fixed = false): RunFont {
+  const run: RunFont = { size: base.size, weight: base.weight, italic: false, family: column.family }
   for (const mark of marks) {
-    if (mark.type.name === "strong" && !fixed) weight = bolder(base.weight)
-    else if (mark.type.name === "em") italic = true
-    else if (mark.type.name === "fontSize") size = mark.attrs.size as number
-    else if (mark.type.name === "fontFamily" && !fixed) family = mark.attrs.family as string
+    if (mark.type.name === "strong" && !fixed) run.weight = bolder(base.weight)
+    else if (mark.type.name === "em") run.italic = true
+    else if (mark.type.name === "fontSize") run.size = mark.attrs.size as number
+    else if (mark.type.name === "fontFamily" && !fixed) run.family = mark.attrs.family as string
   }
-  return { font: `${italic ? "italic " : ""}${weight} ${size}px ${family}`, family, size }
+  return run
+}
+
+const cssFont = (run: RunFont) => `${run.italic ? "italic " : ""}${run.weight} ${run.size}px ${run.family}`
+
+function runFont(marks: readonly Mark[], base: BlockStyle, column: Column, fixed = false): { font: string; family: string; size: number } {
+  const run = marksFont(marks, base, column, fixed)
+  return { font: cssFont(run), family: run.family, size: run.size }
 }
 
 /**
@@ -203,12 +215,12 @@ interface Line {
   pos: number | null
 }
 
-export function measureWithPretext(unit: Unit, column: Column): MeasuredBlock | null {
+export function measureWithPretext(unit: Unit, column: Column, inlineAtoms: InlineAtoms = {}): MeasuredBlock | null {
   const inner = { width: column.width - unit.inset, family: unit.font?.family ?? column.family, size: unit.font?.size }
-  if (unit.row) return measureRows(unit.row, inner)
+  if (unit.row) return measureRows(unit.row, inner, inlineAtoms)
   const style = blockStyle(unit.node)
   if (!style) return null
-  const m = measureText(unit.node, style, inner)
+  const m = measureText(unit.node, style, inner, inlineAtoms)
   return m && { height: m.height, splitCandidates: unit.kind === "splittable" && m.splits.length > 0 ? m.splits : null }
 }
 
@@ -220,7 +232,7 @@ export function measureWithPretext(unit: Unit, column: Column): MeasuredBlock | 
  * all the rows stretches the group to its own height. Null for a
  * group with a merged cell over only some of its rows (spansWholeGroup).
  */
-function measureRows({ table, index, count }: NonNullable<Unit["row"]>, column: Column): MeasuredBlock | null {
+function measureRows({ table, index, count }: NonNullable<Unit["row"]>, column: Column, inlineAtoms: InlineAtoms): MeasuredBlock | null {
   if (!spansWholeGroup(table, index, count)) return null
   const map = TableMap.get(table)
   const widths = columnWidths(tableColumns(table), column.width)
@@ -241,7 +253,7 @@ function measureRows({ table, index, count }: NonNullable<Unit["row"]>, column: 
       let after = 0
       for (let i = 0; i < cell.childCount; i++) {
         const style = cellBlockStyle(cell.child(i), header)
-        const m = style && measureText(cell.child(i), style, { ...column, width })
+        const m = style && measureText(cell.child(i), style, { ...column, width }, inlineAtoms)
         if (!m) return null
         height += (i === 0 ? style.before : Math.max(after, style.before)) + m.height
         after = style.after
@@ -260,7 +272,7 @@ function measureRows({ table, index, count }: NonNullable<Unit["row"]>, column: 
  * bottom, the block's own strut included. The height is the block's box: its
  * margins are the solver's.
  */
-function measureText(node: PMNode, style: BlockStyle, column: Column): { height: number; splits: SplitCandidate[] } | null {
+function measureText(node: PMNode, style: BlockStyle, column: Column, inlineAtoms: InlineAtoms): { height: number; splits: SplitCandidate[] } | null {
   if (column.size != null && node.type.name === "paragraph") style = { ...style, size: column.size }
   const strut = inlineBox(column.family, style.size, style.lineHeight)
   const items: RichInlineItem[] = []
@@ -270,22 +282,40 @@ function measureText(node: PMNode, style: BlockStyle, column: Column): { height:
   const atoms: boolean[] = []
   let supported = true
   node.forEach((child, offset) => {
-    atoms.push(child.type.name === "citation" || child.type.name === "templateVariable")
+    const resolve = Object.hasOwn(inlineAtoms, child.type.name) ? inlineAtoms[child.type.name] : null
+    atoms.push(resolve !== null)
+    const atom = resolve?.(child)
     if (child.isText) {
       const run = runFont(child.marks, style, column)
       items.push({ text: child.text!, font: run.font })
       boxes.push(runBox(run, column, style.lineHeight))
-    } else if (child.type.name === "citation" && child.attrs.text) {
-      const run = runFont(child.marks, style, column)
-      items.push({ text: child.attrs.text as string, font: run.font })
-      boxes.push(runBox(run, column, style.lineHeight))
-    } else if (child.type.name === "templateVariable" && child.attrs.name) {
-      const run = runFont(child.marks, { ...style, weight: VARIABLE.weight }, { ...column, family: VARIABLE.family }, true)
-      items.push({ text: child.attrs.name as string, font: run.font, break: "never", extraWidth: 2 * VARIABLE.padX })
+    } else if (atom?.text && atom.chip) {
+      const { chip } = atom
+      const run = runFont(child.marks, { ...style, weight: chip.weight }, { ...column, family: chip.family }, true)
+      items.push({ text: atom.text, font: run.font, break: "never", extraWidth: 2 * chip.padX })
       // The mark spans around the chip are inline boxes in the text's font: they count on its line too.
       const around = runFont(child.marks, style, column)
-      const [chip, wrap] = [inlineBox(run.family, run.size, style.lineHeight, true), runBox(around, column, style.lineHeight)]
-      boxes.push({ above: Math.max(chip.above, wrap.above), below: Math.max(chip.below, wrap.below) })
+      const [own, wrap] = [inlineBox(run.family, run.size, style.lineHeight, true), runBox(around, column, style.lineHeight)]
+      boxes.push({ above: Math.max(own.above, wrap.above), below: Math.max(own.below, wrap.below) })
+    } else if (atom?.text) {
+      // Breakable text. The mark spans around it stay inline boxes in the marks' font, under the atom's own.
+      const around = marksFont(child.marks, style, column)
+      const wrap = runBox(around, column, style.lineHeight)
+      const { font } = atom
+      if (!font) {
+        items.push({ text: atom.text, font: cssFont(around) })
+        boxes.push(wrap)
+      } else {
+        const run: RunFont = {
+          size: font.size ?? around.size,
+          family: font.family ?? around.family,
+          weight: font.bold ? bolder(style.weight) : around.weight,
+          italic: around.italic || font.italic === true,
+        }
+        const own = inlineBox(run.family, run.size, style.lineHeight)
+        items.push({ text: atom.text, font: cssFont(run) })
+        boxes.push({ above: Math.max(own.above, wrap.above), below: Math.max(own.below, wrap.below) })
+      }
     } else if (child.type.name === "hard_break") {
       items.push({ text: "\n", font: runFont([], style, column).font })
       boxes.push(strut)
