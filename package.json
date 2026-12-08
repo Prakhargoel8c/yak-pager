@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit",
     "e2e": "node tests/e2e.mjs",
     "pretext-compare": "node tests/pretext-compare.mjs",
+    "print": "node tests/print.mjs",
     "table-spike": "node tests/table-spike.mjs"
   },
   "dependencies": {

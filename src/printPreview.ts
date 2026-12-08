@@ -1,22 +1,20 @@
 /**
- * Print preview: the document cut at the layout's breaks (cutter.ts), so the
- * print engine never decides where a page ends. Approach B is one flow with
- * `break-before: page` and @page margins; approach C is one <section> per
- * page with margins and numbers drawn by us, so preview and printout are the
+ * Print preview: the document cut at the layout's breaks (cutter.ts) into one
+ * <section> per page, with margins and page numbers drawn by us, so the print
+ * engine never decides where a page ends and preview and printout are the
  * same rendering. A split paragraph becomes two real <p>s: the print document
  * is a throwaway rendering of the doc model, never editor state.
  */
 import { DOMSerializer } from "prosemirror-model"
+import type { Node as PMNode } from "prosemirror-model"
 import type { EditorView } from "prosemirror-view"
 import { cutPages } from "./cutter"
 import { FONTS, docFont } from "./fonts"
-import { DESK_GAP, PX_PER_IN, SHEET_W, SHEET_H } from "./layout"
+import { DESK_GAP, PAGE_NUMBER_LOOK, PRINT_SHEET_H, SHEET_W, SHEET_H, pageLabel, pageNumberJustify } from "./layout"
 import type { PageGeometry } from "./layout"
 import { paginationKey } from "./paginationPlugin"
-import { typographyCSS } from "./typography"
+import { blockStyle, pageTopCSS, typographyCSS } from "./typography"
 import { isList } from "./units"
-
-const PAGE_SIZE = `${SHEET_W / PX_PER_IN}in ${SHEET_H / PX_PER_IN}in`
 
 /** The editor's @font-face rules, so Kruti Dev and Gayathri print as such. */
 function fontFaceCSS(): string {
@@ -37,64 +35,63 @@ function fontFaceCSS(): string {
 function typography(scope: string, family: string): string {
   return `${typographyCSS(scope, family)}
 ${scope} [data-page-break] { visibility: hidden; }
+/* The line before a cut is an interior line on screen: a full-width filler after it makes it wrap, so it justifies and its trailing space hangs as there. */
+${scope} .cut-here { line-height: 0 !important; }
+${scope} .cut-here::after { content: ""; display: inline-block; width: 100%; vertical-align: top; }
 `
 }
 
-function printCSS(approach: "B" | "C", g: PageGeometry, family: string): string {
-  const margin = `${g.top}px ${g.right}px ${g.bottom}px ${g.left}px`
-  if (approach === "B") {
-    return `
-${fontFaceCSS()}
-/* The page number is a margin box (Chrome 131+; absent on older browsers). */
-@page {
-  size: ${PAGE_SIZE};
-  margin: ${margin};
-  @bottom-center {
-    content: counter(page);
-    font-family: ui-sans-serif, system-ui, sans-serif;
-    font-size: 11px;
-    color: #6b7280;
-  }
-}
-html, body { margin: 0; padding: 0; }
-html { --content-w: ${g.contentW}px; }
-${typography(".doc", family)}
-.new-page { break-before: page; }
-`
-  }
+function printCSS(g: PageGeometry, family: string): string {
   return `
 ${fontFaceCSS()}
-@page { size: ${PAGE_SIZE}; margin: 0; }
+@page { size: 210mm 297mm; margin: 0; }
 html, body { margin: 0; padding: 0; }
 html { --content-w: ${g.contentW}px; }
 .sheet {
   width: ${SHEET_W}px;
   height: ${SHEET_H}px;
   box-sizing: border-box;
-  padding: ${margin};
+  padding: ${g.top + g.header}px ${g.right}px ${g.bottom + g.footer}px ${g.left}px;
   position: relative;
+  /* As the editor: with no top margin, page 1's first block keeps its space before inside the sheet. */
+  display: flow-root;
   page-break-after: always;
 }
 .sheet:last-child { page-break-after: auto; }
+/* A page the editor overfills (a block taller than a page) grows instead of running over the next sheet, and prints on as many sheets of paper as it needs, each with the margins. */
+.sheet-over { height: auto; min-height: ${SHEET_H}px; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
 ${typography(".sheet", family)}
+${pageTopCSS(".sheet + .sheet > :first-child")}
 .page-num {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: ${g.bottom}px;
+  ${PAGE_NUMBER_LOOK}
   display: flex;
-  align-items: center;
-  justify-content: center;
-  font-family: ui-sans-serif, system-ui, sans-serif;
-  font-size: 11px;
-  color: #6b7280;
+  justify-content: ${pageNumberJustify(g.pageNumber)};
+  left: ${g.left}px;
+  width: ${g.contentW}px;
+  top: ${g.header ? g.top : SHEET_H - g.bottom - g.footer}px;
+}
+/* A sheet that grows carries its footer at its end. */
+.sheet-over .page-num { ${g.footer ? `top: auto; bottom: ${g.bottom}px;` : ""} }
+/* Drawn from data-num, as in the editor: a number is never text in the document. */
+.page-num::after { content: attr(data-num); }
+/* One sheet, one sheet of paper: a box that clips is never broken across pages, and it is no taller than the paper. */
+@media print {
+  .sheet:not(.sheet-over) { height: ${PRINT_SHEET_H}px; overflow: hidden; }
 }
 @media screen {
   body { background: #d8dde5; padding: ${DESK_GAP}px 0; }
-  .sheet { margin: 0 auto ${DESK_GAP}px; box-shadow: 0 2px 8px rgba(31, 35, 40, 0.25); }
+  .sheet { margin: 0 auto ${DESK_GAP}px; background: #fff; box-shadow: 0 2px 8px rgba(31, 35, 40, 0.25); }
 }
 `
+}
+
+/** The node `levels` deep along the first (or last) children of `node`, with its DOM, calling `each` on the way down. */
+function descend(node: PMNode, dom: HTMLElement, levels: number, last: boolean, each: (node: PMNode, dom: HTMLElement) => void): void {
+  for (let d = 1; d <= levels; d++) {
+    each(node, dom)
+    if (d === levels || !(isList(node) || node.type.name === "listItem")) return
+    ;[node, dom] = last ? [node.lastChild!, dom.lastElementChild as HTMLElement] : [node.firstChild!, dom.firstElementChild as HTMLElement]
+  }
 }
 
 function renderPages(view: EditorView): HTMLElement[][] {
@@ -103,87 +100,61 @@ function renderPages(view: EditorView): HTMLElement[][] {
   return cutPages(view.state.doc, layout.breaks).map((page) =>
     page.map((piece) => {
       const el = serializer.serializeNode(piece.node) as HTMLElement
-      // The line before a cut is an interior line on screen, so justify keeps
-      // it flush; in print it is the last line of a real paragraph.
-      if (piece.continued) {
-        let [node, dom] = [piece.node, el]
-        while (isList(node) || node.type.name === "listItem") [node, dom] = [node.lastChild!, dom.lastElementChild as HTMLElement]
+      let cut: HTMLElement | null = null
+      descend(piece.node, el, piece.openEnd, true, (node, dom) => {
         if (node.type.name === "table") dom.classList.add("table-continues")
-        else if (node.attrs.align === "justify") dom.style.setProperty("text-align-last", "justify")
-      }
+        if (!node.isTextblock) return
+        cut = dom
+        // The lines move into a span that carries the line height, so the filler line (.cut-here) has none.
+        const lines = document.createElement("span")
+        lines.style.lineHeight = String(blockStyle(node)!.lineHeight)
+        lines.append(...dom.childNodes)
+        dom.append(lines)
+        dom.classList.add("cut-here")
+      })
       // An item cut in two keeps its marker on the page where it starts.
-      let [node, dom, depth] = [piece.node, el, 1]
-      while (depth < piece.continuation && (isList(node) || node.type.name === "listItem")) {
+      descend(piece.node, el, piece.continuation, false, (node, dom) => {
         if (node.type.name === "listItem") dom.classList.add("li-continued")
-        ;[node, dom, depth] = [node.firstChild!, dom.firstElementChild as HTMLElement, depth + 1]
+        if (node.type.name === "table") dom.classList.add("table-continued")
+      })
+      // An empty line holds its height in the editor through a trailing <br>, as does one ending in a hard break.
+      for (const block of [el, ...el.querySelectorAll<HTMLElement>("p, h1, h2, h3")]) {
+        if (block !== cut && block.matches("p, h1, h2, h3") && (!block.lastChild || block.lastChild.nodeName === "BR")) block.append(document.createElement("br"))
       }
-      if (piece.continuation >= depth && node.type.name === "table") dom.classList.add("table-continued")
       return el
     })
   )
 }
 
 /** Blocks are joined with no whitespace: the column is pre-wrap, so a newline would render as a line. */
-function buildPrintHTML(view: EditorView, approach: "B" | "C"): string {
-  const pages = renderPages(view)
-  const body =
-    approach === "B"
-      ? pages
-          .map((group, i) => {
-            if (i > 0 && group[0]) group[0].classList.add("new-page")
-            return group.map((el) => el.outerHTML).join("")
-          })
-          .join("")
-      : pages
-          .map((group, i) => {
-            const sec = document.createElement("section")
-            sec.className = "sheet"
-            sec.append(...group)
-            const num = document.createElement("div")
-            num.className = "page-num"
-            num.textContent = String(i + 1)
-            sec.append(num)
-            return sec.outerHTML
-          })
-          .join("")
-  const wrapped = approach === "B" ? `<main class="doc">${body}</main>` : body
-  const { geometry } = paginationKey.getState(view.state)!.layout
+function buildPrintHTML(view: EditorView): string {
+  const { layout } = paginationKey.getState(view.state)!
+  const body = renderPages(view)
+    .map((group, i) => {
+      const sec = document.createElement("section")
+      sec.className = layout.pages[i].fill > layout.geometry.contentH ? "sheet sheet-over" : "sheet"
+      sec.append(...group)
+      const label = pageLabel(layout.geometry.pageNumber, i + 1, layout.pages.length)
+      if (label != null) {
+        const num = document.createElement("div")
+        num.className = "page-num"
+        num.dataset.num = label
+        sec.append(num)
+      }
+      return sec.outerHTML
+    })
+    .join("")
   const family = FONTS[docFont(view.state)].family
   return `<!doctype html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>yak-pager print preview (${approach})</title>
-<style>${printCSS(approach, geometry, family)}</style>
+<title>yak-pager print preview</title>
+<style>${printCSS(layout.geometry, family)}</style>
 </head>
-<body>${wrapped}</body>
+<body>${body}</body>
 </html>
 `
-}
-
-let printFrameB: HTMLIFrameElement | null = null
-
-function printB(view: EditorView): void {
-  printFrameB?.remove()
-  const frame = document.createElement("iframe")
-  printFrameB = frame
-  frame.id = "print-frame-b"
-  // Off-screen but rendered: some browsers refuse to print a display:none iframe.
-  frame.style.cssText = `position:fixed;left:-10000px;top:0;width:${SHEET_W}px;height:${SHEET_H}px;border:0;`
-  frame.srcdoc = buildPrintHTML(view, "B")
-  frame.addEventListener("load", () => {
-    const w = frame.contentWindow
-    if (!w) return
-    w.addEventListener("afterprint", () => {
-      frame.remove()
-      if (printFrameB === frame) printFrameB = null
-    })
-    w.setTimeout(() => {
-      w.focus()
-      w.print()
-    }, 50)
-  })
-  document.body.append(frame)
 }
 
 let modal: HTMLDivElement | null = null
@@ -195,7 +166,7 @@ function closeModal(): void {
   refit = null
 }
 
-function previewC(view: EditorView): void {
+function openPreview(view: EditorView): void {
   closeModal()
 
   const m = document.createElement("div")
@@ -205,7 +176,7 @@ function previewC(view: EditorView): void {
   const head = document.createElement("div")
   head.className = "pm-head"
   const title = document.createElement("span")
-  title.textContent = "Print preview — approach C: one <section> per page"
+  title.textContent = "Print preview"
   const actions = document.createElement("div")
   actions.className = "pm-actions"
   const printBtn = document.createElement("button")
@@ -223,7 +194,7 @@ function previewC(view: EditorView): void {
   const frame = document.createElement("iframe")
   frame.className = "pm-frame"
   frame.style.width = `${SHEET_W}px`
-  frame.srcdoc = buildPrintHTML(view, "C")
+  frame.srcdoc = buildPrintHTML(view)
   zoom.append(frame)
   body.append(zoom)
   m.append(head, body)
@@ -258,21 +229,13 @@ function previewC(view: EditorView): void {
   modal = m
 }
 
-export function buildPrintPreviewButtons(view: EditorView, mount: HTMLElement): void {
+export function buildPrintPreviewButton(view: EditorView, mount: HTMLElement): void {
   const b = document.createElement("button")
-  b.textContent = "Preview B"
-  b.title =
-    "Approach B: one continuous flow with break-before: page at the layout's break positions; page boxes, margins and numbers come from @page. Opens the browser print dialog."
-  b.onclick = () => printB(view)
-
-  const c = document.createElement("button")
-  c.textContent = "Preview C"
-  c.className = "preview-c"
-  c.title =
-    "Approach C: real page containers (<section> per page) filled by cutting the document; margins and numbers are DOM. Opens an in-app preview whose own document prints."
-  c.onclick = () => previewC(view)
-
-  mount.append(b, c)
+  b.textContent = "Print preview"
+  b.className = "print-preview"
+  b.title = "The document cut into one page container per page at the editor's breaks; margins and page numbers are DOM. The preview's own document prints."
+  b.onclick = () => openPreview(view)
+  mount.append(b)
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && modal != null) closeModal()

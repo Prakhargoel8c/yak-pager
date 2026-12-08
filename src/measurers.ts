@@ -21,7 +21,22 @@ export interface Measurer {
 
 export function domMeasurer(view: EditorView): Measurer {
   return {
-    measure: (unit) => measureBlock(view, view.nodeDOM(unit.at) as HTMLElement | null, unit),
+    measure: (unit) => {
+      const el = view.nodeDOM(unit.at) as HTMLElement | null
+      if (!el || !unit.row || unit.row.count === 1) return measureBlock(view, el, unit)
+      // A group of merged rows. A gap row left between them from the last layout takes the place of
+      // a spanned row, so it is out of the table while the rows are read.
+      const rows: Element[] = []
+      const stale: HTMLElement[] = []
+      for (let row: Element | null = el; row && rows.length < unit.row.count; row = row.nextElementSibling) {
+        if (row.classList.contains("page-gap")) stale.push(row as HTMLElement)
+        else rows.push(row)
+      }
+      for (const gap of stale) gap.style.display = "none"
+      const height = rows.reduce((h, row) => h + row.getBoundingClientRect().height, 0)
+      for (const gap of stale) gap.style.display = ""
+      return { height, splitCandidates: null }
+    },
     invalidate() {},
   }
 }
@@ -53,15 +68,16 @@ const sameSplits = (a: SplitCandidate[] | null, b: SplitCandidate[] | null) =>
   (a ?? []).every((s, i) => s.pos === b![i].pos && Math.abs(s.height - b![i].height) < 0.5)
 
 /** Where the two adapters disagree (a height off by 0.5px or more, or different split candidates), for tests/pretext-compare.mjs. */
-export function compareWithDom(view: EditorView): { compared: number; diffs: MeasureDiff[]; rows: { pos: number; dom: number; pretext: number }[] } {
+export function compareWithDom(view: EditorView): { compared: number; declined: number[]; diffs: MeasureDiff[]; rows: { pos: number; dom: number; pretext: number }[] } {
   const pretext = pretextMeasurer(view)
   const dom = domMeasurer(view)
   const diffs: MeasureDiff[] = []
   const rows: { pos: number; dom: number; pretext: number }[] = []
+  const declined: number[] = []
   let compared = 0
   units(view.state.doc).forEach((unit, index) => {
     const p = pretext.measure(unit)
-    if (!p) return
+    if (!p) return void declined.push(unit.at)
     compared++
     const d = dom.measure(unit)!
     if (unit.row) rows.push({ pos: unit.at, dom: d.height, pretext: p.height })
@@ -69,5 +85,5 @@ export function compareWithDom(view: EditorView): { compared: number; diffs: Mea
       diffs.push({ index, offset: unit.at, type: unit.node.type.name, text: unit.node.textContent.slice(0, 80), dom: d, pretext: p })
     }
   })
-  return { compared, diffs, rows }
+  return { compared, declined, diffs, rows }
 }

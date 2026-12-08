@@ -2,10 +2,17 @@
  * A MutationObserver brackets the apply step of every pass; classify()
  * reduces its records to logical operations (a widget moved, a push changed,
  * a widget created) and counts anything else as "other". Reporting only.
+ *
+ * "rewrap": a gap is a direct child of its textblock, so a break moving
+ * into, out of or across marked text makes ProseMirror split, join or rebuild
+ * the mark's wrapper element there. The text is unchanged. Expected only in
+ * a textblock whose gap was added, removed or moved in the same pass; when
+ * the break moves within one, ProseMirror may leave the gap's element where
+ * it is and move the text around it, so the plugin names the moved gaps.
  */
 import type { ApiCounts } from "./apiMeter"
 
-export type OpKind = "setAttribute" | "removeAttribute" | "insertBefore" | "create" | "remove" | "other"
+export type OpKind = "setAttribute" | "removeAttribute" | "insertBefore" | "create" | "remove" | "rewrap" | "other"
 
 export type ReflowOps = Record<OpKind, number>
 
@@ -27,19 +34,32 @@ export interface ReflowReport {
 export interface AuditEnv {
   stack: Node
   created: Set<Node>
+  /** The gaps whose break changed position this pass. */
+  moved: Set<Node>
 }
 
 const isGap = (n: Node): n is HTMLElement => n.nodeType === 1 && (n as Element).classList.contains("page-gap")
+const isTextblock = (n: Node) => /^(P|H[1-6])$/.test(n.nodeName)
+/** Mark wrappers, and the inline atoms carried inside one. */
+const isWrapper = (n: Node) => n.nodeType === 3 || /^(SPAN|STRONG|EM|U|MARK)$/.test(n.nodeName)
+
+function textblockOf(n: Node | null): Node | null {
+  while (n && !isTextblock(n)) n = n.parentNode
+  return n
+}
+
 const gapName = (el: HTMLElement) => `.page-gap-${el.dataset.page}`
 
 export function classify(records: MutationRecord[], env: AuditEnv): { ops: ReflowReport["ops"]; counts: ReflowOps } {
   const ops: ReflowReport["ops"] = []
-  const counts: ReflowOps = { setAttribute: 0, removeAttribute: 0, insertBefore: 0, create: 0, remove: 0, other: 0 }
+  const counts: ReflowOps = { setAttribute: 0, removeAttribute: 0, insertBefore: 0, create: 0, remove: 0, rewrap: 0, other: 0 }
 
   // A move can surface as one record or as separate remove+add records.
   const net = new Map<HTMLElement, { added: boolean; removed: boolean }>()
   const otherChildList: MutationRecord[] = []
   const textSplits: MutationRecord[] = []
+  const regapped = new Set<Node>()
+  for (const gap of env.moved) if (gap.parentNode) regapped.add(gap.parentNode)
   for (const r of records) {
     if (r.type !== "childList") continue
     // Moving an inline widget re-splits the text nodes around it: part of the move.
@@ -50,6 +70,7 @@ export function classify(records: MutationRecord[], env: AuditEnv): { ops: Reflo
     }
     const gaps = nodes.filter(isGap)
     if (gaps.length === 0) otherChildList.push(r)
+    else regapped.add(r.target)
     for (const g of gaps) {
       const d = net.get(g) ?? { added: false, removed: false }
       if (Array.from(r.addedNodes).includes(g)) d.added = true
@@ -99,7 +120,9 @@ export function classify(records: MutationRecord[], env: AuditEnv): { ops: Reflo
   }
   for (const r of otherChildList) {
     const n = r.addedNodes[0] ?? r.removedNodes[0]
-    ops.push({ kind: "other", text: `childList ${r.addedNodes.length ? "+" : "-"}${n?.nodeName ?? "?"} under ${r.target.nodeName}` })
+    const block = textblockOf(r.target)
+    const rewrap = block != null && regapped.has(block) && [...r.addedNodes, ...r.removedNodes].every(isWrapper)
+    ops.push({ kind: rewrap ? "rewrap" : "other", text: `childList ${r.addedNodes.length ? "+" : "-"}${n?.nodeName ?? "?"} under ${r.target.nodeName}` })
   }
 
   for (const op of ops) counts[op.kind]++
@@ -108,6 +131,7 @@ export function classify(records: MutationRecord[], env: AuditEnv): { ops: Reflo
 
 export interface ReflowAudit {
   created(el: HTMLElement): void
+  moved(el: HTMLElement): void
   begin(): void
   end(): ReturnType<typeof classify>
   disconnect(): void
@@ -117,14 +141,17 @@ export function createReflowAudit(stack: HTMLElement): ReflowAudit {
   const mo = new MutationObserver(() => {})
   mo.observe(stack, { childList: true, subtree: true, attributes: true, attributeOldValue: true })
   const created = new Set<Node>()
+  const moved = new Set<Node>()
   return {
     created: (el) => created.add(el),
+    moved: (el) => moved.add(el),
     begin() {
       mo.takeRecords()
     },
     end() {
-      const result = classify(mo.takeRecords(), { stack, created })
+      const result = classify(mo.takeRecords(), { stack, created, moved })
       created.clear()
+      moved.clear()
       return result
     },
     disconnect: () => mo.disconnect(),

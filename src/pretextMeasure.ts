@@ -6,6 +6,7 @@
  * typography.ts, the table the editor's CSS is generated from.
  */
 import type { Mark, Node as PMNode } from "prosemirror-model"
+import { TableMap } from "prosemirror-tables"
 import type { EditorView } from "prosemirror-view"
 import {
   layoutNextRichInlineLineRange,
@@ -16,8 +17,8 @@ import {
 import type { PreparedRichInline, RichInlineItem, RichInlineLineRange } from "@chenglou/pretext/rich-inline"
 import type { MeasuredBlock } from "./measure"
 import type { SplitCandidate } from "./solver"
-import { columnWidths, tableColumns } from "./tables"
-import { TABLE, TEXT_FLOW, blockStyle, cellBlockStyle } from "./typography"
+import { columnWidths, spansWholeGroup, tableColumns } from "./tables"
+import { TABLE, TEXT_FLOW, VARIABLE, blockStyle, cellBlockStyle } from "./typography"
 import type { BlockStyle } from "./typography"
 import type { Unit } from "./units"
 
@@ -46,8 +47,8 @@ export function clearInlineBoxes(): void {
 }
 
 /** Whether the browser keeps this text on one line at `width`: laid out once in a hidden probe, and cached. */
-function fitsInBrowser(runs: { text: string; font: string }[], width: number): boolean {
-  const key = `${width}|${runs.map((r) => `${r.font}\u0000${r.text}`).join("\u0001")}`
+function fitsInBrowser(runs: { text: string; font: string; chip: boolean }[], width: number): boolean {
+  const key = `${width}|${runs.map((r) => `${r.font}\u0000${r.chip}\u0000${r.text}`).join("\u0001")}`
   let fits = edgeFits.get(key)
   if (fits === undefined) {
     const probe = document.createElement("div")
@@ -55,6 +56,7 @@ function fitsInBrowser(runs: { text: string; font: string }[], width: number): b
     for (const run of runs) {
       const span = document.createElement("span")
       span.style.font = run.font
+      if (run.chip) span.style.cssText += `;display:inline-block;white-space:nowrap;padding:0 ${VARIABLE.padX}px`
       span.textContent = run.text
       probe.append(span)
     }
@@ -64,10 +66,13 @@ function fitsInBrowser(runs: { text: string; font: string }[], width: number): b
     const range = document.createRange()
     range.setStart(first, 0)
     range.setEnd(first, 1)
-    const top = range.getBoundingClientRect().top
+    const firstRect = range.getBoundingClientRect()
     range.setStart(last, last.length - 1)
     range.setEnd(last, last.length)
-    fits = Math.abs(range.getBoundingClientRect().top - top) < 1
+    const lastRect = range.getBoundingClientRect()
+    // Same line when the glyph boxes overlap by over half the shorter: runs in different fonts or sizes sit at different tops.
+    const overlap = Math.min(firstRect.bottom, lastRect.bottom) - Math.max(firstRect.top, lastRect.top)
+    fits = overlap > 0.5 * Math.min(firstRect.height, lastRect.height)
     probe.remove()
     edgeFits.set(key, fits)
   }
@@ -92,7 +97,7 @@ function lineRanges(prepared: PreparedRichInline, items: RichInlineItem[], width
     let range = loose
     if (loose.width > width - EDGE) {
       const runs = materializeRichInlineLineRange(prepared, loose).fragments
-        .map((f) => ({ text: f.text, font: items[f.itemIndex].font }))
+        .map((f) => ({ text: f.text, font: items[f.itemIndex].font, chip: items[f.itemIndex].break === "never" }))
         .filter((r) => r.text.length > 0)
       while (runs.length > 0) {
         const last = runs[runs.length - 1]
@@ -121,17 +126,21 @@ function lineRanges(prepared: PreparedRichInline, items: RichInlineItem[], width
  * 1.3 is 28 there, 28.6 in Chrome and Firefox). Probed once per font and
  * size from a hidden element.
  */
-function inlineBox(family: string, size: number, lineHeight: number): InlineBox {
-  const key = `${family}/${size}/${lineHeight}`
+function inlineBox(family: string, size: number, lineHeight: number, chip = false): InlineBox {
+  const key = `${family}/${size}/${lineHeight}/${chip}`
   let box = inlineBoxes.get(key)
   if (box === undefined) {
     const probe = document.createElement("div")
     probe.style.cssText = `position:absolute;visibility:hidden;left:-9999px;top:0;white-space:nowrap;font-family:${family};font-size:${size}px;line-height:${lineHeight}`
     const baseline = document.createElement("span")
     baseline.style.cssText = "display:inline-block;width:0;height:0"
-    probe.append("x", baseline)
+    // An inline-block's box is laid out as a block, and can sit a pixel off where an inline box of the same font would.
+    const inner = document.createElement("span")
+    if (chip) inner.style.display = "inline-block"
+    inner.textContent = "x"
+    probe.append(inner, baseline)
     document.body.append(probe)
-    const rect = probe.getBoundingClientRect()
+    const rect = (chip ? inner : probe).getBoundingClientRect()
     const above = baseline.getBoundingClientRect().top - rect.top
     box = { above, below: rect.height - above }
     probe.remove()
@@ -154,24 +163,38 @@ function lineHeightOf(boxes: InlineBox[]): number {
 /** `strong` is `font-weight: bolder` in the UA stylesheet. */
 const bolder = (weight: number) => (weight < 600 ? 700 : 900)
 
-function runFont(marks: readonly Mark[], base: BlockStyle, column: Column): { font: string; family: string; size: number } {
+/** `fixed`: the element sets its own weight and family, so only size and slant come from the marks around it. */
+function runFont(marks: readonly Mark[], base: BlockStyle, column: Column, fixed = false): { font: string; family: string; size: number } {
   let size = base.size
   let weight = base.weight
   let italic = false
   let family = column.family
   for (const mark of marks) {
-    if (mark.type.name === "strong") weight = bolder(base.weight)
+    if (mark.type.name === "strong" && !fixed) weight = bolder(base.weight)
     else if (mark.type.name === "em") italic = true
     else if (mark.type.name === "fontSize") size = mark.attrs.size as number
-    else if (mark.type.name === "fontFamily") family = mark.attrs.family as string
+    else if (mark.type.name === "fontFamily" && !fixed) family = mark.attrs.family as string
   }
   return { font: `${italic ? "italic " : ""}${weight} ${size}px ${family}`, family, size }
 }
 
-/** The editor's text column: its content width and font-family. */
+/**
+ * A run's inline box. The fontSize span sits outside the fontFamily span, so
+ * around a run in another family it is a box of that size in the block's
+ * family, and counts on the run's lines too.
+ */
+function runBox(run: { family: string; size: number }, column: Column, lineHeight: number): InlineBox {
+  const own = inlineBox(run.family, run.size, lineHeight)
+  if (run.family === column.family) return own
+  const outer = inlineBox(column.family, run.size, lineHeight)
+  return { above: Math.max(own.above, outer.above), below: Math.max(own.below, outer.below) }
+}
+
+/** The editor's text column: its content width and font-family, and the paragraph font size when a list item sets one. */
 export interface Column {
   width: number
   family: string
+  size?: number | null
 }
 
 interface Line {
@@ -181,54 +204,88 @@ interface Line {
 }
 
 export function measureWithPretext(unit: Unit, column: Column): MeasuredBlock | null {
-  const inner = unit.inset ? { ...column, width: column.width - unit.inset } : column
-  if (unit.row) return measureRow(unit.node, unit.row.table, inner)
+  const inner = { width: column.width - unit.inset, family: unit.font?.family ?? column.family, size: unit.font?.size }
+  if (unit.row) return measureRows(unit.row, inner)
   const style = blockStyle(unit.node)
   if (!style) return null
   const m = measureText(unit.node, style, inner)
   return m && { height: m.height, splitCandidates: unit.kind === "splittable" && m.splits.length > 0 ? m.splits : null }
 }
 
-/** The tallest cell: its blocks stacked at the cell's content width, plus padding and bottom border. */
-function measureRow(row: PMNode, table: PMNode, column: Column): MeasuredBlock | null {
+/**
+ * A group of rows: each row is as tall as its tallest cell (its blocks stacked
+ * at the cell's content width, plus padding and bottom border). A cell keeps
+ * its blocks' margins inside: the first's above and the last's below stay
+ * whole, and two between blocks collapse to the larger. A cell merged across
+ * all the rows stretches the group to its own height. Null for a
+ * group with a merged cell over only some of its rows (spansWholeGroup).
+ */
+function measureRows({ table, index, count }: NonNullable<Unit["row"]>, column: Column): MeasuredBlock | null {
+  if (!spansWholeGroup(table, index, count)) return null
+  const map = TableMap.get(table)
   const widths = columnWidths(tableColumns(table), column.width)
-  let col = 0
-  let tallest = 0
-  let supported = true
-  row.forEach((cell) => {
-    const span = cell.attrs.colspan as number
-    const outer = widths.slice(col, col + span).reduce((a, b) => a + b, 0)
-    const width = outer - 2 * TABLE.padX - TABLE.border - (col === 0 ? TABLE.border : 0)
-    col += span
-    const header = cell.type.name === "tableHeader"
-    let height = 0
-    cell.forEach((block) => {
-      const style = cellBlockStyle(block, header)
-      const m = style && measureText(block, style, { ...column, width })
-      if (!m) supported = false
-      else height += m.height
-    })
-    tallest = Math.max(tallest, height)
-  })
-  return supported ? { height: tallest + 2 * TABLE.padY + TABLE.border, splitCandidates: null } : null
+  const rows = new Array<number>(count).fill(0)
+  let merged = 0
+  const seen = new Set<number>()
+  for (let r = index; r < index + count; r++) {
+    for (let c = 0; c < map.width; c++) {
+      const pos = map.map[r * map.width + c]
+      if (seen.has(pos)) continue
+      seen.add(pos)
+      const cell = table.nodeAt(pos)!
+      const { left, right, top, bottom } = map.findCell(pos)
+      const outer = widths.slice(left, right).reduce((a, b) => a + b, 0)
+      const width = outer - 2 * TABLE.padX - TABLE.border
+      const header = cell.type.name === "tableHeader"
+      let height = 2 * TABLE.padY + TABLE.border
+      let after = 0
+      for (let i = 0; i < cell.childCount; i++) {
+        const style = cellBlockStyle(cell.child(i), header)
+        const m = style && measureText(cell.child(i), style, { ...column, width })
+        if (!m) return null
+        height += (i === 0 ? style.before : Math.max(after, style.before)) + m.height
+        after = style.after
+      }
+      height += after
+      if (bottom - top === 1) rows[r - index] = Math.max(rows[r - index], height)
+      else merged = Math.max(merged, height)
+    }
+  }
+  return { height: Math.max(merged, rows.reduce((a, b) => a + b, 0)), splitCandidates: null }
 }
 
 /**
  * Line heights follow CSS for a unitless line-height: each run's inline box
  * sits on the baseline, and a line spans from the highest top to the lowest
- * bottom, the block's own strut included.
+ * bottom, the block's own strut included. The height is the block's box: its
+ * margins are the solver's.
  */
 function measureText(node: PMNode, style: BlockStyle, column: Column): { height: number; splits: SplitCandidate[] } | null {
+  if (column.size != null && node.type.name === "paragraph") style = { ...style, size: column.size }
   const strut = inlineBox(column.family, style.size, style.lineHeight)
   const items: RichInlineItem[] = []
   const starts: number[] = []
   const boxes: InlineBox[] = []
+  // An atom is one position: a line can start a page only where the atom starts.
+  const atoms: boolean[] = []
   let supported = true
   node.forEach((child, offset) => {
+    atoms.push(child.type.name === "citation" || child.type.name === "templateVariable")
     if (child.isText) {
       const run = runFont(child.marks, style, column)
       items.push({ text: child.text!, font: run.font })
-      boxes.push(inlineBox(run.family, run.size, style.lineHeight))
+      boxes.push(runBox(run, column, style.lineHeight))
+    } else if (child.type.name === "citation" && child.attrs.text) {
+      const run = runFont(child.marks, style, column)
+      items.push({ text: child.attrs.text as string, font: run.font })
+      boxes.push(runBox(run, column, style.lineHeight))
+    } else if (child.type.name === "templateVariable" && child.attrs.name) {
+      const run = runFont(child.marks, { ...style, weight: VARIABLE.weight }, { ...column, family: VARIABLE.family }, true)
+      items.push({ text: child.attrs.name as string, font: run.font, break: "never", extraWidth: 2 * VARIABLE.padX })
+      // The mark spans around the chip are inline boxes in the text's font: they count on its line too.
+      const around = runFont(child.marks, style, column)
+      const [chip, wrap] = [inlineBox(run.family, run.size, style.lineHeight, true), runBox(around, column, style.lineHeight)]
+      boxes.push({ above: Math.max(chip.above, wrap.above), below: Math.max(chip.below, wrap.below) })
     } else if (child.type.name === "hard_break") {
       items.push({ text: "\n", font: runFont([], style, column).font })
       boxes.push(strut)
@@ -246,12 +303,15 @@ function measureText(node: PMNode, style: BlockStyle, column: Column): { height:
       const line = materializeRichInlineLineRange(prepared, range)
       const onLine = [strut]
       let pos: number | null = null
+      let found = false
       for (const fragment of line.fragments) {
         if (fragment.text.length > 0) onLine.push(boxes[fragment.itemIndex])
-        if (pos === null) {
-          const k = fragment.text.search(/\S/)
-          if (k >= 0) pos = starts[fragment.itemIndex] + fragment.sourceStart + k
-        }
+        if (found) continue
+        const k = fragment.text.search(/\S/)
+        if (k < 0) continue
+        found = true
+        if (!atoms[fragment.itemIndex]) pos = starts[fragment.itemIndex] + fragment.sourceStart + k
+        else if (fragment.sourceStart + k === 0) pos = starts[fragment.itemIndex]
       }
       lines.push({ height: lineHeightOf(onLine), pos })
     }
@@ -265,10 +325,10 @@ function measureText(node: PMNode, style: BlockStyle, column: Column): { height:
   let top = 0
   const splits: SplitCandidate[] = []
   lines.forEach((line, i) => {
-    if (i > 0 && line.pos !== null) splits.push({ pos: line.pos, height: style.padTop + top })
+    if (i > 0 && line.pos !== null) splits.push({ pos: line.pos, height: top })
     top += line.height
   })
-  return { height: style.padTop + top + style.padBottom, splits }
+  return { height: top, splits }
 }
 
 /** One layout read per pass: the column inside the editor's side padding (the page margin), and its font-family. */

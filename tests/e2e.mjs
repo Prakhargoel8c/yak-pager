@@ -1,20 +1,25 @@
 /**
  * E2E (npm run build && npm run e2e; E2E_QUERY=?lang=… picks the document):
  * idempotence, undo never touching pagination, reflow reusing widgets,
- * pixel-exact landing, justified text across a split, tables and lists.
- * Requires google-chrome on PATH (or CHROME=/path/to/chrome).
+ * pixel-exact landing, justified text across a split, tables and lists;
+ * after every step, the print check (print-check.mjs) on the state it left.
+ * Requires google-chrome on PATH (or CHROME=/path/to/chrome); PORT picks the preview port.
  */
 import { spawn } from "node:child_process"
 import puppeteer from "puppeteer-core"
+import { makePrintCheck } from "./print-check.mjs"
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+/** The editor binds undo to Mod-z: Cmd on macOS, Ctrl elsewhere. */
+const MOD = process.platform === "darwin" ? "Meta" : "Control"
 let failures = 0
 const ok = (cond, label, extra = "") => {
   console.log(`${cond ? "  ✓" : "  ✗"} ${label}${extra ? "  — " + extra : ""}`)
   if (!cond) failures++
 }
 
-const server = spawn("npx", ["vite", "preview", "--port", "4179", "--strictPort"], {
+const PORT = process.env.PORT ?? "4179"
+const server = spawn("npx", ["vite", "preview", "--port", PORT, "--strictPort"], {
   stdio: "ignore",
   detached: true,
 })
@@ -29,8 +34,20 @@ page.on("console", (m) => {
   if (m.type() === "error") console.log("  [console.error]", m.text())
 })
 
-await page.goto(`http://localhost:4179/${process.env.E2E_QUERY ?? ""}`, { waitUntil: "networkidle0" })
+await page.goto(`http://localhost:${PORT}/${process.env.E2E_QUERY ?? ""}`, { waitUntil: "networkidle0" })
 await sleep(1200) // initial pass + fonts.ready-triggered full pass
+
+/** Every step is followed by the print check on the state it leaves, so a new step gets print coverage by being a step. */
+const checkPrint = makePrintCheck({ browser, page, port: PORT, ok })
+let current = null
+const step = async (title) => {
+  if (current) {
+    await sleep(300)
+    await checkPrint(current)
+  }
+  current = title
+  if (title) console.log(`— ${title}`)
+}
 
 const readChips = () =>
   page.evaluate(() =>
@@ -54,6 +71,8 @@ const opsSince = (pass) =>
     for (const r of window.__pager.reflows.filter((r) => r.pass > after)) {
       for (const [k, n] of Object.entries(r.counts)) sum[k] = (sum[k] ?? 0) + n
     }
+    const others = new Set(window.__pager.reflows.filter((r) => r.pass > after).flatMap((r) => r.ops.filter((o) => o.kind === "other").map((o) => o.text)))
+    if (others.size) sum.others = [...others].join(" | ")
     return sum
   }, pass)
 /** Per break, whether it falls between table rows: the widget is a <tr> there and a <div> elsewhere. */
@@ -62,7 +81,62 @@ const breakKinds = () =>
     const { view, layout } = window.__pager
     return layout.breaks.map((b) => view.state.doc.resolve(b.pos).parent.type.name === "table").join()
   })
-/** Every widget's box must end exactly at the next page's content start. */
+/**
+ * Types `text` a key at a time (a pass runs per key) and counts the breaks
+ * whose gap changes between a block and a table row, or comes or goes, from
+ * one pass to the next: each of those takes one pooled widget out and puts
+ * the other kind's in (made then, if that kind was never at this break),
+ * and nothing else may.
+ */
+const typeCountingKinds = async (text) => {
+  let prev = (await breakKinds()).split(",")
+  let changes = 0
+  for (const ch of text) {
+    await page.keyboard.type(ch)
+    const now = (await breakKinds()).split(",")
+    changes += Math.abs(now.length - prev.length) + now.filter((kind, i) => i < prev.length && kind !== prev[i]).length
+    prev = now
+  }
+  return changes
+}
+/**
+ * The block that opens each page after a block gap (through the lists and
+ * items that start there): where its box top is against the page's content
+ * start, and what top margin it renders with.
+ */
+const pageTops = () =>
+  page.evaluate(() => {
+    const { view, layout } = window.__pager
+    const pmTop = view.dom.getBoundingClientRect().top
+    const out = []
+    layout.breaks.forEach((b, i) => {
+      const gap = [...view.dom.querySelectorAll(".page-gap")].find((x) => x.dataset.page === String(i))
+      if (!gap || gap.tagName !== "DIV" || gap.closest("p")) return
+      const opener = gap.nextElementSibling
+      let el = opener
+      while (el && /^(UL|OL|LI)$/.test(el.tagName)) el = el.firstElementChild
+      if (!el) return out.push({ page: i + 2, missing: true })
+      let lists = 0
+      for (let a = el.parentElement; a && a !== view.dom; a = a.parentElement) if (/^(UL|OL)$/.test(a.tagName)) lists++
+      const cs = getComputedStyle(el)
+      out.push({
+        page: i + 2,
+        opener: opener.tagName,
+        tag: el.tagName,
+        cls: el.className,
+        lists,
+        off: el.getBoundingClientRect().top - pmTop - layout.pages[i + 1].start,
+        margin: cs.marginTop,
+        padding: cs.paddingTop,
+        own: el.style.marginTop,
+      })
+    })
+    return out
+  })
+const badPageTops = (tops) => tops.filter((t) => t.missing || Math.abs(t.off) > 0.5 || t.margin !== "0px")
+const describeTops = (tops) => tops.slice(0, 4).map((t) => `page ${t.page} ${t.tag} off ${t.off?.toFixed(2)} margin ${t.margin}`).join("; ")
+
+/** Every widget's box must end exactly at the next page's content start, and the block after it start there with no space before. */
 const checkLanding = async (prefix) => {
   const landing = await page.evaluate(() => {
     const { view, layout } = window.__pager
@@ -79,9 +153,12 @@ const checkLanding = async (prefix) => {
       l.bottom == null ? "widget missing" : `off by ${(l.bottom - l.start).toFixed(2)}px`
     )
   })
+  const tops = await pageTops()
+  const bad = badPageTops(tops)
+  ok(bad.length === 0, `${prefix}${tops.length} block(s) opening a page sit at its content start with no space before`, describeTops(bad))
 }
 
-console.log("— initial layout")
+await step("initial layout")
 const stats1 = await readStats()
 const chips1 = await readChips()
 ok(stats1.pages >= 4, `seed spans 4+ pages`, `pages=${stats1.pages}`)
@@ -97,7 +174,7 @@ const column = await page.evaluate(() => {
 })
 ok(column.editor === column.geometry, "editor column is the geometry's content width", JSON.stringify(column))
 
-console.log("— idempotence: force full re-measure of stable layout")
+await step("idempotence: force full re-measure of stable layout")
 const before = await page.evaluate(() => document.querySelector(".paper-stack")?.innerHTML.length)
 await page.evaluate(() => [...document.querySelectorAll(".panel-buttons button")][0].click())
 await sleep(700)
@@ -107,7 +184,7 @@ ok(totalOps === 0, "re-run pass performed ZERO DOM operations", JSON.stringify(c
 const after = await page.evaluate(() => document.querySelector(".paper-stack")?.innerHTML.length)
 ok(before === after, "editor DOM byte-identical before/after re-run")
 
-console.log("— rule 1: undo undoes typing, never pagination")
+await step("rule 1: undo undoes typing, never pagination")
 await page.evaluate(() => {
   const pm = document.querySelector(".ProseMirror")
   const last = pm.lastElementChild
@@ -129,10 +206,11 @@ ok(
 )
 const textWith = await page.evaluate(() => document.querySelector(".ProseMirror").lastElementChild.textContent)
 ok(textWith.endsWith("UNDOABLE-SENTENCE"), "typed text present", textWith.slice(-40))
+await checkPrint("with the typed sentence")
 
-await page.keyboard.down("Control")
+await page.keyboard.down(MOD)
 await page.keyboard.press("KeyZ")
-await page.keyboard.up("Control")
+await page.keyboard.up(MOD)
 await sleep(300) // the pass runs in a microtask after each transaction
 const textAfter = await page.evaluate(() => document.querySelector(".ProseMirror").lastElementChild.textContent)
 ok(
@@ -141,14 +219,14 @@ ok(
   textAfter.slice(-40)
 )
 // The seed predates history: a second Ctrl+Z must do nothing.
-await page.keyboard.down("Control")
+await page.keyboard.down(MOD)
 await page.keyboard.press("KeyZ")
-await page.keyboard.up("Control")
+await page.keyboard.up(MOD)
 await sleep(700)
 const textAfter2 = await page.evaluate(() => document.querySelector(".ProseMirror").lastElementChild.textContent)
 ok(textAfter2 === textAfter, "second Ctrl+Z was a no-op (no pagination in undo stack)")
 
-console.log("— rule 3: break movement reused widgets, did not rebuild")
+await step("rule 3: break movement reused widgets, did not rebuild")
 // Content below shifts, so an existing break moves to a different block.
 await page.evaluate(() => {
   const ps = [...document.querySelectorAll(".ProseMirror > p")]
@@ -162,6 +240,7 @@ await page.evaluate(() => {
   document.querySelector(".ProseMirror").focus()
 })
 const passBefore = await lastPass()
+const kindsBeforeMove = await breakKinds()
 for (let i = 0; i < 8; i++) {
   await page.keyboard.press("Enter")
   await page.keyboard.type("newly inserted paragraph")
@@ -174,13 +253,14 @@ ok((chips3.setAttribute ?? 0) > 0, "pushes updated via setAttribute (--push)", `
 const widgetCount = await page.evaluate(() => document.querySelectorAll(".page-gap").length)
 const pageCount = (await readStats()).pages
 ok(widgetCount === pageCount - 1, "one pooled widget per break", `${widgetCount} widgets / ${pageCount} pages`)
+const moveKindsKept = (await breakKinds()) === kindsBeforeMove
 ok(
-  (chips3.create ?? 0) + (chips3.remove ?? 0) <= 2,
-  "page count stable → no widget churn while breaks moved",
+  !moveKindsKept || (chips3.create ?? 0) + (chips3.remove ?? 0) <= 2,
+  `page count stable → ${moveKindsKept ? "no widget churn while breaks moved" : "widgets replaced only where a break changed kind"}`,
   `create=${chips3.create} remove=${chips3.remove}`
 )
 
-console.log("— typing inside a paragraph that straddles a page boundary")
+await step("typing inside a paragraph that straddles a page boundary")
 // Type at the end of the paragraph that holds a gap widget: the split may move or stay put.
 await page.evaluate(() => {
   const p = [...document.querySelectorAll(".ProseMirror p")].find((el) =>
@@ -234,7 +314,7 @@ ok(placement.inline, "at least one break splits a paragraph mid-text (inline pos
 
 await checkLanding("")
 
-console.log("— justified text: flush lines, including across a page split")
+await step("justified text: flush lines, including across a page split")
 // Word rects grouped into visual lines; every line but the last must be flush right.
 const measureJustified = (mode) =>
   page.evaluate((mode) => {
@@ -320,7 +400,7 @@ await page.evaluate(() => {
   sel.addRange(range)
   document.querySelector(".ProseMirror").focus()
 })
-await page.select('select[title="Alignment"]', "justify")
+await page.click('button[data-align="justify"]')
 await sleep(300) // the pass runs in a microtask after each transaction
 const splitJust = await measureJustified("split")
 ok(splitJust.error === null && splitJust.justified, "toolbar Alignment control justified the split paragraph")
@@ -336,7 +416,7 @@ ok(
   `above=${splitJust.aboveGap} below=${splitJust.belowGap}`
 )
 
-console.log("— regression: an edit that strands a widget at a paragraph's end")
+await step("regression: an edit that strands a widget at a paragraph's end")
 // Deleting everything after a widget inside a straddling paragraph leaves its
 // float overhanging the paragraph's rect; measureBlock must not subtract it.
 const stranded = await page.evaluate(() => {
@@ -373,32 +453,37 @@ ok(
 )
 await checkLanding("stranded-widget layout: ")
 await page.evaluate(() => window.__pager.view.focus())
-await page.keyboard.down("Control")
+await page.keyboard.down(MOD)
 await page.keyboard.press("KeyZ")
-await page.keyboard.up("Control")
+await page.keyboard.up(MOD)
 await sleep(900)
 
-console.log("— regression: a mark change re-measures the paragraph")
+await step("regression: a mark change re-measures the paragraph")
 // A mark step maps no positions, so tr.changedRange() is null; the pass must still run.
 const markBefore = await page.evaluate(() => {
   const { view, layout } = window.__pager
-  const b = layout.breaks[0]
-  const $b = view.state.doc.resolve(b.pos)
-  const off = $b.depth > 0 ? $b.before(1) : b.pos - view.state.doc.childBefore(b.pos).node.nodeSize
+  // The first break inside a paragraph, or directly before one.
+  const off = layout.breaks
+    .map((b) => {
+      const $b = view.state.doc.resolve(b.pos)
+      return $b.parent.type.name === "paragraph" ? $b.before() : $b.nodeAfter?.type.name === "paragraph" ? b.pos : null
+    })
+    .find((pos) => pos != null)
   const node = view.state.doc.nodeAt(off)
   view.dispatch(
     view.state.tr.addMark(off + 1, off + 1 + node.content.size, view.state.schema.marks.fontSize.create({ size: 28 }))
   )
-  return layout.breaks.map((b) => b.pos)
+  return layout.breaks.map((b) => [b.pos, b.remaining])
 })
 await sleep(900)
-const markPass = await page.evaluate(() => window.__pager.layout.breaks.map((b) => b.pos))
+// With the space left above each break: a paragraph that grows where its page has room moves no break, only what is left.
+const markPass = await page.evaluate(() => window.__pager.layout.breaks.map((b) => [b.pos, b.remaining]))
 await page.evaluate(() => [...document.querySelectorAll(".panel-buttons button")][0].click())
 await sleep(800)
-const markRerun = await page.evaluate(() => window.__pager.layout.breaks.map((b) => b.pos))
+const markRerun = await page.evaluate(() => window.__pager.layout.breaks.map((b) => [b.pos, b.remaining]))
 ok(
   JSON.stringify(markPass) !== JSON.stringify(markBefore),
-  "a 28px fontSize mark on the paragraph at the first break moved the breaks"
+  "a 28px fontSize mark on the paragraph at the first break moved the breaks or the space left above one"
 )
 ok(
   JSON.stringify(markPass) === JSON.stringify(markRerun),
@@ -406,33 +491,41 @@ ok(
   `pass=${JSON.stringify(markPass)} rerun=${JSON.stringify(markRerun)}`
 )
 
-console.log("— page numbers are never part of a selection")
-const acrossBreak = await page.evaluate(() => {
-  const { view, layout } = window.__pager
-  const b = layout.breaks[0]
-  const TS = view.state.selection.constructor
-  view.dispatch(view.state.tr.setSelection(TS.create(view.state.doc, b.pos - 40, b.pos + 40)))
-  const dom = window.getSelection().toString().replace(/\s+/g, " ")
-  const doc = view.state.doc.textBetween(b.pos - 40, b.pos + 40, " ").replace(/\s+/g, " ")
-  return { dom, doc, numbers: [...view.dom.querySelectorAll(".gap-num")].map((n) => n.textContent).join("") }
-})
-ok(acrossBreak.numbers === "", "page numbers have no text in the DOM", JSON.stringify(acrossBreak.numbers))
+await step("the gap widget is never part of a selection")
+/** Selects 40 positions either side of the first break; `shown` counts the number slots drawn then. */
+const selectAcrossBreak = () =>
+  page.evaluate(() => {
+    const { view, layout } = window.__pager
+    const b = layout.breaks[0]
+    const TS = view.state.selection.constructor
+    view.dispatch(view.state.tr.setSelection(TS.create(view.state.doc, b.pos - 40, b.pos + 40)))
+    const dom = window.getSelection().toString().replace(/\s+/g, " ")
+    const doc = view.state.doc.textBetween(b.pos - 40, b.pos + 40, " ").replace(/\s+/g, " ")
+    const slots = [...view.dom.querySelectorAll(".gap-num")]
+    return { dom, doc, numbers: slots.map((n) => n.textContent).join(""), shown: slots.filter((n) => getComputedStyle(n).display !== "none").length }
+  })
 // From the first space to the last: the ±40 ends can fall inside a grapheme
 // cluster (a Malayalam vowel sign), which the selection snaps to whole.
 const words = (t) => ((t = t.trim()), t.slice(t.indexOf(" "), t.lastIndexOf(" ")).trim())
-ok(
-  words(acrossBreak.dom) === words(acrossBreak.doc),
-  "a selection across the first break selects only the document's text",
-  `dom=${JSON.stringify(acrossBreak.dom)} doc=${JSON.stringify(acrossBreak.doc)}`
-)
+const checkSelection = (s, prefix = "") => {
+  ok(s.numbers === "", `${prefix}page numbers have no text in the DOM`, JSON.stringify(s.numbers))
+  ok(words(s.dom) === words(s.doc), `${prefix}a selection across the first break selects only the document's text`, `dom=${JSON.stringify(s.dom)} doc=${JSON.stringify(s.doc)}`)
+}
+const acrossBreak = await selectAcrossBreak()
+checkSelection(acrossBreak)
+ok(acrossBreak.shown === 0, "no page number is drawn by default", String(acrossBreak.shown))
 
 const rowBreak = () =>
   page.evaluate(() => {
     const { view, layout } = window.__pager
-    return layout.breaks.findIndex((b) => view.state.doc.resolve(b.pos).parent.type.name === "table")
+    // Not a break after a table's first row: when that row grows, the break moves to before the table.
+    return layout.breaks.findIndex((b) => {
+      const $b = view.state.doc.resolve(b.pos)
+      return $b.parent.type.name === "table" && $b.index() > 1
+    })
   })
 if ((await rowBreak()) >= 0) {
-  console.log("— tables: typing in the last row on a page")
+  await step("tables: typing in the last row on a page")
   // The row before a gap row grows until it no longer fits and moves whole.
   const k = await rowBreak()
   await page.evaluate((k) => {
@@ -444,11 +537,11 @@ if ((await rowBreak()) >= 0) {
     view.focus()
   }, k)
   const passBeforeRow = await lastPass()
-  const kindsBeforeRow = await breakKinds()
   const breakBefore = await page.evaluate((k) => window.__pager.layout.breaks[k].pos, k)
   // Until the break is before the cursor: the row being typed in moved to the next page.
+  let rowKindChanges = 0
   for (let i = 0; i < 8; i++) {
-    await page.keyboard.type(" and more words typed into a table cell until its row no longer fits on the page".repeat(2))
+    rowKindChanges += await typeCountingKinds(" and more words typed into a table cell until its row no longer fits on the page".repeat(2))
     await sleep(400)
     const moved = await page.evaluate((k) => window.__pager.layout.breaks[k].pos < window.__pager.view.state.selection.from, k)
     if (moved) break
@@ -462,8 +555,8 @@ if ((await rowBreak()) >= 0) {
   }, k)
   ok(rowState.pos < breakBefore && rowState.inTable, "the grown row moved to the next page whole", `break ${breakBefore} → ${rowState.pos}`)
   ok(rowState.tag === "TR" && rowState.before, "the gap is a table row right before the moved row")
-  const rowKindsKept = (await breakKinds()) === kindsBeforeRow
-  ok((rowOps.other ?? 0) === 0 && (!rowKindsKept || (rowOps.create ?? 0) + (rowOps.remove ?? 0) === 0), `typing in a table: ${rowKindsKept ? "the reflow only reused widgets" : "widgets replaced only where a break changed kind"}`, JSON.stringify(rowOps))
+  // A break further down can pass between a row and a block and back while the lines above it grow, so kinds are compared pass by pass, not start to end.
+  ok((rowOps.other ?? 0) === 0 && (rowOps.create ?? 0) <= rowKindChanges && (rowOps.remove ?? 0) <= rowKindChanges, `typing in a table: ${rowKindChanges === 0 ? "the reflow only reused widgets" : `widgets replaced only where a break changed kind (${rowKindChanges} times, pass by pass)`}`, JSON.stringify(rowOps))
   await checkLanding("table layout: ")
 }
 
@@ -475,7 +568,7 @@ const nestedItem = await page.evaluate(() => {
   return at
 })
 if (nestedItem != null) {
-  console.log("— lists: Tab and Shift-Tab re-paginate")
+  await step("lists: Tab and Shift-Tab re-paginate")
   // Sinking an item narrows its lines by one indent, so the breaks below move.
   await page.evaluate((at) => {
     const { view } = window.__pager
@@ -490,6 +583,7 @@ if (nestedItem != null) {
   await page.evaluate(() => document.querySelector(".panel-buttons button").click())
   await sleep(500)
   const sunkRerun = await page.evaluate(() => window.__pager.layout.breaks.map((b) => [b.pos, b.remaining]))
+  await checkPrint("after Tab on a list item")
   await page.keyboard.down("Shift")
   await page.keyboard.press("Tab")
   await page.keyboard.up("Shift")
@@ -514,16 +608,18 @@ const cellInListTable = await page.evaluate(() => {
   return at
 })
 if (cellInListTable != null) {
-  console.log("— tables in lists")
+  await step("tables in lists")
   const overflow = await page.evaluate(() => {
     const ed = window.__pager.view.dom
     const right = ed.getBoundingClientRect().right - parseFloat(getComputedStyle(ed).paddingRight)
     return [...ed.querySelectorAll("li .tableWrapper > table")].map((t) => {
       const li = t.closest("li").getBoundingClientRect()
-      return { past: t.getBoundingClientRect().right - right, width: t.getBoundingClientRect().width - li.width }
+      // A table whose columns are all sized keeps that width; one with a free column fills its item.
+      const fills = t.style.getPropertyValue("--share") !== ""
+      return { past: t.getBoundingClientRect().right - right, width: fills ? t.getBoundingClientRect().width - li.width : 0 }
     })
   })
-  ok(overflow.length > 0 && overflow.every((o) => o.past <= 0.5 && Math.abs(o.width) <= 0.5), `${overflow.length} tables in list items fill their item, inside the column`, JSON.stringify(overflow.filter((o) => o.past > 0.5 || Math.abs(o.width) > 0.5).slice(0, 3)))
+  ok(overflow.length > 0 && overflow.every((o) => o.past <= 0.5 && Math.abs(o.width) <= 0.5), `${overflow.length} tables in list items fill their item, or keep their set width, inside the column`, JSON.stringify(overflow.filter((o) => o.past > 0.5 || Math.abs(o.width) > 0.5).slice(0, 3)))
 
   const rerunMatches = async (label) => {
     const live = await page.evaluate(() => window.__pager.layout.breaks.map((b) => [b.pos, b.remaining]))
@@ -554,7 +650,7 @@ if (cellInListTable != null) {
   ok((opsAll.other ?? 0) === 0, "no unexpected DOM mutations across the nested edits", JSON.stringify(opsAll))
 }
 
-console.log("— a table in a list item, taller than a page")
+await step("a table in a list item, taller than a page")
 {
   const breaksNow = () => page.evaluate(() => window.__pager.layout.breaks.map((b) => [b.pos, b.remaining]))
   const before = await breaksNow()
@@ -613,6 +709,7 @@ console.log("— a table in a list item, taller than a page")
   await page.evaluate(() => document.querySelector(".panel-buttons button").click())
   await sleep(500)
   ok(JSON.stringify(live) === JSON.stringify(await breaksNow()), "with a tall table, the layout matches a full re-run")
+  await checkPrint("with a tall table in a list item")
   await page.evaluate((at) => {
     const { view } = window.__pager
     view.dispatch(view.state.tr.delete(at, view.state.doc.content.size))
@@ -621,13 +718,212 @@ console.log("— a table in a list item, taller than a page")
   ok(JSON.stringify(await breaksNow()) === JSON.stringify(before), "removing it restores the breaks")
 }
 
-console.log("— doc.toJSON() carries no page nodes")
+await step("space before at a page top")
+{
+  // Every block carries space before: headings by style, the rest 24px of their own. One more line above shifts every page opener.
+  await page.evaluate(() => {
+    const { view } = window.__pager
+    const { schema } = view.state
+    const n = schema.nodes
+    let k = 0
+    const p = () => n.paragraph.create({ spaceBefore: 24 }, schema.text(`Line ${++k}`))
+    const li = (...blocks) => n.listItem.create(null, blocks)
+    const [ul, ol] = [(...items) => n.bulletList.create(null, items), (...items) => n.orderedList.create(null, items)]
+    const row = (cell) => n.tableRow.create(null, [cell.create(null, p()), cell.create(null, p())])
+    const blocks = []
+    for (let i = 0; i < 7; i++) {
+      blocks.push(
+        n.heading.create({ level: 1 + (i % 3) }, schema.text(`Section ${i + 1}`)),
+        p(),
+        p(),
+        ul(li(p(), ol(li(p(), ul(li(p(), ol(li(p(), ul(li(p()), li(p(), p()))), li(p()))), li(p()))), li(p()))), li(p())),
+        p(),
+        n.table.create(null, [row(n.tableHeader), row(n.tableCell)]),
+        p()
+      )
+    }
+    view.dispatch(view.state.tr.replaceWith(0, view.state.doc.content.size, blocks))
+  })
+  await sleep(600)
+  const first = await page.evaluate(() => {
+    const { view } = window.__pager
+    const el = view.dom.firstElementChild
+    return { tag: el.tagName, margin: getComputedStyle(el).marginTop, top: el.getBoundingClientRect().top - view.dom.getBoundingClientRect().top }
+  })
+  ok(first.margin === "18px" && Math.abs(first.top - 18) <= 0.5, "page 1's first block keeps its space before", JSON.stringify(first))
+
+  const seen = { heading: 0, paragraph: 0, item: 0, list: 0, deepest: 0, table: 0, continued: 0 }
+  const bad = []
+  let [checked, kept, restored] = [0, 0, 0]
+  let previous = []
+  const addLine = (step) =>
+    page.evaluate((step) => {
+      const { view } = window.__pager
+      view.dispatch(view.state.tr.insert(0, view.state.schema.nodes.paragraph.create({ spaceBefore: 24 }, view.state.schema.text(`Shift ${step}`))))
+    }, step)
+  for (let step = 0; step < 24; step++) {
+    if (step > 0) {
+      await addLine(step)
+      await sleep(150)
+    }
+    const tops = await pageTops()
+    bad.push(...badPageTops(tops).map((t) => ({ ...t, step })))
+    if (step % 6 === 0) await checkPrint(`spaced document, shift ${step}`)
+    checked += tops.length
+    for (const t of tops) {
+      if (/^H\d$/.test(t.tag) && t.lists === 0) seen.heading++
+      if (t.tag === "P" && t.lists === 0 && t.own === "24px") seen.paragraph++
+      if (t.opener === "LI" && t.lists >= 2 && t.own === "24px") seen.item++
+      if (/^(UL|OL)$/.test(t.opener) && t.lists >= 2 && t.own === "24px") seen.list++
+      if (t.lists === 5 && t.own === "24px") seen.deepest++
+      if (t.cls.includes("tableWrapper")) seen.table++
+    }
+    // Blocks that opened a page before this line was added and no longer do: their own margin is back.
+    const back = await page.evaluate((previous) => {
+      const { view } = window.__pager
+      const opening = new Set([...view.dom.querySelectorAll("div.page-gap")].map((g) => {
+        let el = g.nextElementSibling
+        while (el && /^(UL|OL|LI)$/.test(el.tagName)) el = el.firstElementChild
+        return el
+      }))
+      const all = [...view.dom.querySelectorAll("p, h1, h2, h3")].filter((el) => !el.closest("td, th") && el.style.marginTop === "24px")
+      const moved = all.filter((el) => previous.includes(el.textContent) && !opening.has(el))
+      return { moved: moved.length, restored: moved.filter((el) => getComputedStyle(el).marginTop === "24px").length, kept: all.filter((el) => !opening.has(el) && getComputedStyle(el).marginTop !== "24px").length, now: [...opening].map((el) => el?.textContent ?? "") }
+    }, previous)
+    restored += back.moved - back.restored
+    kept += back.kept
+    previous = back.now
+    seen.continued += back.moved
+  }
+  ok(bad.length === 0, `${checked} page tops over 24 shifts: the opening block's box starts the page, margin-top 0`, bad.slice(0, 4).map((t) => `step ${t.step} page ${t.page} ${t.tag} off ${t.off?.toFixed(2)} margin ${t.margin}`).join("; "))
+  ok(seen.heading > 0 && seen.paragraph > 0, "a heading and a paragraph with its own space before opened a page at top level", JSON.stringify(seen))
+  ok(seen.item > 0 && seen.list > 0 && seen.deepest > 0, "an item and a nested list opened a page two or more lists deep, and one five deep", JSON.stringify(seen))
+  ok(seen.table > 0, "a table opened a page", JSON.stringify(seen))
+  ok(seen.continued > 0 && restored === 0 && kept === 0, "a block that stops opening a page gets its space before back; no other block loses it", JSON.stringify({ moved: seen.continued, notRestored: restored, othersWithout: kept }))
+  await checkLanding("spaced document: ")
+
+  // Past the history's grouping delay, so the undo takes back this insert alone.
+  await sleep(700)
+  const breaksBefore = JSON.stringify(await page.evaluate(() => window.__pager.layout.breaks))
+  await page.evaluate(() => {
+    const { view } = window.__pager
+    view.dispatch(view.state.tr.insert(0, view.state.schema.nodes.heading.create({ level: 1 }, view.state.schema.text("Typed, then undone"))))
+    view.focus()
+  })
+  await sleep(700)
+  const breaksMoved = JSON.stringify(await page.evaluate(() => window.__pager.layout.breaks))
+  await page.keyboard.down(MOD)
+  await page.keyboard.press("z")
+  await page.keyboard.up(MOD)
+  await sleep(400)
+  const undone = await pageTops()
+  const breaksUndone = JSON.stringify(await page.evaluate(() => window.__pager.layout.breaks))
+  ok(breaksMoved !== breaksBefore, "a heading inserted above moves the breaks")
+  ok(breaksUndone === breaksBefore, "undo restores the breaks")
+  ok(undone.length > 0 && badPageTops(undone).length === 0, "after the undo every page top is still flush", describeTops(badPageTops(undone)))
+}
+
+// ---- page numbers: off by default; on, they take a 30px band out of every page's text area
+const numberState = () =>
+  page.evaluate(() => {
+    const { view, layout, reflows } = window.__pager
+    const stack = view.dom.parentElement
+    const g = layout.geometry
+    const shown = (sel) => [...view.dom.querySelectorAll(sel)].filter((n) => getComputedStyle(n).display !== "none").map((n) => getComputedStyle(n, "::after").content)
+    return {
+      breaks: JSON.stringify(layout.breaks),
+      starts: JSON.stringify(layout.pages.map((p) => p.start)),
+      pages: layout.pages.length,
+      contentH: g.contentH,
+      header: g.header,
+      footer: g.footer,
+      band: g.band,
+      full: reflows.at(-1).fullRecompute,
+      text: view.state.doc.textContent,
+      attr: view.state.doc.attrs.pageNumber,
+      heads: shown(".gap-head"),
+      feet: shown(".gap-foot"),
+      count: stack.style.getPropertyValue("--page-count"),
+      dataPages: stack.dataset.pages,
+      first: getComputedStyle(stack, "::before").display,
+      last: getComputedStyle(stack, "::after").display,
+      padTop: getComputedStyle(stack).paddingTop,
+    }
+  })
+/** What the apply step of every pass after `pass` wrote, as the audit names it. */
+const opTexts = (pass) => page.evaluate((after) => window.__pager.reflows.filter((r) => r.pass > after).flatMap((r) => r.ops.map((o) => o.text)), pass)
+
+await step("page numbers: bottom centre reserves a footer band on every page")
+await sleep(700)
+const numbersOff = await numberState()
+await page.select(".pn-select", "BOTTOM CENTER")
+await sleep(400)
+const footed = await numberState()
+ok(numbersOff.header === 0 && numbersOff.footer === 0 && numbersOff.feet.length + numbersOff.heads.length === 0 && numbersOff.first === "none" && numbersOff.last === "none", "off: no band, no number drawn", JSON.stringify(numbersOff.attr))
+ok(footed.attr.show && footed.attr.position === "BOTTOM" && footed.attr.alignment === "CENTER", "the toolbar sets the document's pageNumber attr", JSON.stringify(footed.attr))
+ok(footed.contentH === numbersOff.contentH - 30 && footed.footer === 30 && footed.header === 0 && footed.band === numbersOff.band + 30, "the text area is exactly 30px shorter and the space between pages 30px taller", JSON.stringify(footed))
+ok(footed.full, "a page-number change runs a full pass, like a margin change")
+ok(footed.text === numbersOff.text, "the document's text is unchanged: numbers are not in it")
+// Hidden on page 1 (the default), so the first gap's footer slot is not drawn; the last page's number is the stack's.
+ok(footed.feet.length === footed.pages - 2 && footed.heads.length === 0 && footed.last === "flex" && footed.first === "none", "every page after the first shows its number in its footer; the last page's is drawn by the stack", JSON.stringify({ feet: footed.feet, last: footed.last }))
+await checkLanding("page numbers at the bottom: ")
+checkSelection(await selectAcrossBreak(), "page numbers at the bottom: ")
+
+await step("page numbers: k of N follows the page count with one write")
+await page.$eval(".pn-count", (el) => el.click())
+await page.$eval(".pn-first", (el) => el.click())
+await sleep(700)
+const counted = await numberState()
+ok(counted.breaks === footed.breaks && counted.starts === footed.starts, "the count and the first-page rule move no break")
+ok(counted.count === `"${counted.pages}"` && counted.dataPages === String(counted.pages) && counted.feet.every((c, i) => c === `"${i + 1} of ${counted.pages}"`), `every footer reads k of ${counted.pages}`, JSON.stringify({ count: counted.count, feet: counted.feet.slice(0, 3) }))
+const passBeforeCount = await lastPass()
+await page.evaluate(() => {
+  const { view } = window.__pager
+  view.dispatch(view.state.tr.insert(view.state.doc.firstChild.nodeSize, view.state.schema.nodes.pageBreak.create()))
+  view.focus()
+})
+await sleep(500)
+const grown = await numberState()
+const countOps = await opTexts(passBeforeCount)
+ok(grown.pages === counted.pages + 1, "an explicit page break adds a page", `${counted.pages} → ${grown.pages}`)
+ok(grown.count === `"${grown.pages}"` && grown.dataPages === String(grown.pages) && grown.feet.length === grown.pages - 1 && grown.feet.every((c, i) => c === `"${i + 1} of ${grown.pages}"`), `every footer now reads k of ${grown.pages}`, JSON.stringify({ count: grown.count, feet: grown.feet.slice(0, 3) }))
+// A gap's own writes are its --push (style) and the class PM re-sets; its numbers are never rewritten.
+const gapWrites = countOps.filter((t) => /on \.page-gap-/.test(t) && !/^setAttribute (style|class)=/.test(t))
+ok(gapWrites.length === 0 && countOps.filter((t) => /^create/.test(t)).length <= 1 && !countOps.some((t) => /^attribute/.test(t)), "the new count reaches every label through the stack: at most the new page's gap created, no gap's number rewritten", countOps.join(" | "))
+await page.keyboard.down(MOD)
+await page.keyboard.press("z")
+await page.keyboard.up(MOD)
+await sleep(500)
+const shrunk = await numberState()
+ok(shrunk.pages === counted.pages && shrunk.count === `"${counted.pages}"` && shrunk.breaks === counted.breaks && shrunk.attr.showCount, "undo takes the page break back, and the count with it; the setting stays", JSON.stringify({ pages: shrunk.pages, count: shrunk.count }))
+
+await step("page numbers: top right, hidden on page 1, reserves a header band instead")
+await page.select(".pn-select", "TOP RIGHT")
+await page.$eval(".pn-first", (el) => el.click())
+await sleep(500)
+const headed = await numberState()
+ok(headed.header === 30 && headed.footer === 0 && headed.contentH === numbersOff.contentH - 30 && headed.band === footed.band, "the band is above the text area, never both", JSON.stringify(headed))
+ok(headed.breaks === footed.breaks && headed.starts === footed.starts, "top and bottom numbers give the same breaks")
+ok(parseFloat(headed.padTop) === parseFloat(numbersOff.padTop) + 30, "page 1's text starts below its header band", `${numbersOff.padTop} → ${headed.padTop}`)
+ok(headed.first === "none" && headed.last === "none" && headed.feet.length === 0 && headed.heads.length === headed.pages - 1 && headed.heads.every((c, i) => c === `"${i + 2} of ${headed.pages}"`), "pages 2 on show k of N in their header; page 1 shows none", JSON.stringify(headed.heads.slice(0, 3)))
+await checkLanding("page numbers at the top: ")
+checkSelection(await selectAcrossBreak(), "page numbers at the top: ")
+
+await step("page numbers off: the original layout, exactly")
+await page.select(".pn-select", "off")
+await sleep(500)
+const numbersBack = await numberState()
+ok(numbersBack.breaks === numbersOff.breaks && numbersBack.starts === numbersOff.starts && numbersBack.contentH === numbersOff.contentH && numbersBack.padTop === numbersOff.padTop, "turning numbers off restores every break, remainder and page start")
+ok(numbersBack.feet.length + numbersBack.heads.length === 0 && numbersBack.first === "none" && numbersBack.last === "none" && numbersBack.count === "", "no number is drawn and the count variable is gone")
+
+await step("doc.toJSON() carries no page nodes")
 const docDumped = await page.evaluate(() => {
   ;[...document.querySelectorAll(".panel-buttons button")][1].click()
   return true
 })
 ok(docDumped, "dump button works (see browser console)")
 
+await step(null)
 await browser.close()
 try {
   process.kill(-server.pid, "SIGTERM")

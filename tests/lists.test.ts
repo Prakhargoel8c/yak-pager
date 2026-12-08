@@ -16,7 +16,8 @@ import { LIST } from "../src/typography"
 import { buildSeedDoc } from "../src/seed"
 
 const { doc, paragraph, heading, bulletList, orderedList, listItem } = schema.nodes
-const p = (s = "") => paragraph.create(null, s ? schema.text(s) : [])
+/** No space after: the fake heights below are whole, as when spacing was padding. */
+const p = (s = "") => paragraph.create({ spaceAfter: 0 }, s ? schema.text(s) : [])
 const li = (...blocks: PMNode[]) => listItem.create(null, blocks)
 const ul = (...items: PMNode[]) => bulletList.create(null, items)
 const ol = (...items: PMNode[]) => orderedList.create(null, items)
@@ -135,13 +136,13 @@ describe("paginating nested lists", () => {
 
   it("splits a deep item's paragraph at a line boundary", () => {
     const { layout } = run(nested, {
-      intro: block(500),
+      intro: block(567),
       one: block(100),
       "one.a": block(100),
       "one.a.i": block(100),
       deep: { height: 200, splitCandidates: [{ pos: 2, height: 50 }, { pos: 3, height: 100 }, { pos: 4, height: 150 }] },
     })
-    // 800 placed above "deep"; 64px left: one line (50) fits.
+    // 867 of 931 placed above "deep"; 64px left: one line (50) fits.
     const deepAt = at(nested, "deep")
     expect(layout.breaks).toEqual([{ pos: deepAt + 1 + 2, remaining: 14 }])
     expect(nested.resolve(layout.breaks[0].pos).parent.textContent).toBe("deep")
@@ -149,11 +150,11 @@ describe("paginating nested lists", () => {
   })
 
   it("breaks between two items, before the item, not between it and its paragraph", () => {
-    const { layout } = run(nested, { intro: block(700), one: block(50), "one.a": block(50), "one.a.i": block(50), deep: block(10), "deep 2": block(20), "one.b": block(40) })
-    // 700 + 50 + 50 + 50 + 10 = 860; "deep 2" (20) does not fit, and cannot split, so it moves.
+    const { layout } = run(nested, { intro: block(767), one: block(50), "one.a": block(50), "one.a.i": block(50), deep: block(10), "deep 2": block(20), "one.b": block(40) })
+    // 767 + 50 + 50 + 50 + 10 = 927 of 931; "deep 2" (20) does not fit, and cannot split, so it moves.
     const deep2 = units(nested).find((u) => u.node.textContent === "deep 2")!
     expect(layout.breaks.map((b) => b.pos)).toEqual([deep2.pos])
-    const { layout: l3 } = run(nested, { intro: block(830), "one.b": block(40) })
+    const { layout: l3 } = run(nested, { intro: block(897), "one.b": block(40) })
     const oneB = units(nested).find((u) => u.node.textContent === "one.b")!
     expect(l3.breaks.map((b) => b.pos)).toEqual([oneB.pos])
     expect(nested.nodeAt(l3.breaks[0].pos)!.type).toBe(listItem)
@@ -162,7 +163,7 @@ describe("paginating nested lists", () => {
   })
 
   it("a list whose first line does not fit moves whole, its break before the list", () => {
-    const { layout } = run(nested, { intro: block(850), one: block(24) })
+    const { layout } = run(nested, { intro: block(917), one: block(24) })
     expect(layout.breaks[0].pos).toBe(7)
     expect(nested.resolve(7).parent.type).toBe(doc)
   })
@@ -278,3 +279,60 @@ describe("list seeds", () => {
   })
 })
 
+
+describe("a list item's own font", () => {
+  const item = (attrs: Record<string, unknown>, ...blocks: PMNode[]) => listItem.create(attrs, blocks)
+  const dom = (node: PMNode) => (node.type.spec.toDOM!(node) as unknown as [string, { style?: string }])[1]
+  const parsed = (style: Record<string, string>) => {
+    const rule = listItem.spec.parseDOM![0] as { getAttrs(dom: unknown): unknown }
+    return rule.getAttrs({ style: { fontSize: "", fontFamily: "", ...style } })
+  }
+
+  it("is two optional attrs, rendered as inline style on the li only when set", () => {
+    expect(li(p("a")).attrs).toEqual({ fontSize: null, fontFamily: null })
+    expect(dom(li(p("a")))).toEqual({})
+    expect(dom(item({ fontSize: 20 }, p("a")))).toEqual({ style: "font-size: 20px" })
+    expect(dom(item({ fontSize: 13, fontFamily: "Arial, sans-serif" }, p("a")))).toEqual({ style: "font-size: 13px; font-family: Arial, sans-serif" })
+  })
+
+  it("is read back from the li's style", () => {
+    expect(parsed({})).toEqual({ fontSize: null, fontFamily: null })
+    expect(parsed({ fontSize: "20px", fontFamily: "Arial, sans-serif" })).toEqual({ fontSize: 20, fontFamily: "Arial, sans-serif" })
+    expect(parsed({ fontSize: "larger" })).toEqual({ fontSize: null, fontFamily: null })
+  })
+
+  it("reaches every unit in the item, and none outside it", () => {
+    const t = schema.nodes.table.create(null, [schema.nodes.tableRow.create(null, [schema.nodes.tableCell.create(null, p("cell"))])])
+    const d = doc.create(null, [p("before"), ul(item({ fontSize: 20, fontFamily: "Arial" }, p("one"), heading.create({ level: 3 }, schema.text("head")), t), li(p("two"))), p("after")])
+    const fonts = units(d).map((u) => [u.node.textContent, u.font])
+    const own = { size: 20, family: "Arial" }
+    expect(fonts).toEqual([["before", undefined], ["one", own], ["head", own], ["cell", own], ["two", undefined], ["after", undefined]])
+  })
+
+  it("comes from the nearest item that sets it, size and family each on their own", () => {
+    const d = doc.create(null, [
+      ul(
+        item(
+          { fontSize: 24, fontFamily: "Arial" },
+          p("outer"),
+          ol(li(p("inherits")), item({ fontSize: 12 }, p("own size"), ul(item({ fontFamily: "Courier" }, p("own family")))), li(p("inherits again")))
+        )
+      ),
+    ])
+    const fonts = Object.fromEntries(units(d).map((u) => [u.node.textContent, u.font]))
+    expect(fonts).toEqual({
+      outer: { size: 24, family: "Arial" },
+      inherits: { size: 24, family: "Arial" },
+      "own size": { size: 12, family: "Arial" },
+      "own family": { size: 12, family: "Courier" },
+      "inherits again": { size: 24, family: "Arial" },
+    })
+  })
+
+  it("the formatting seed holds such items, some nested", () => {
+    const fonts = units(buildSeedDoc("format")).filter((u) => u.font)
+    expect(new Set(fonts.map((u) => u.font!.size)).size).toBeGreaterThanOrEqual(4)
+    expect(new Set(fonts.map((u) => u.font!.family)).size).toBeGreaterThanOrEqual(3)
+    expect(fonts.some((u) => u.row)).toBe(true)
+  })
+})

@@ -67,6 +67,8 @@ export const LANGUAGES: Record<string, { label: string; text: SeedText; font: Fo
   table: { label: "English + tables", text: en as SeedText, font: "georgia" },
   list: { label: "English + lists", text: en as SeedText, font: "georgia" },
   nested: { label: "Tables in lists", text: en as SeedText, font: "georgia" },
+  format: { label: "Formatting", text: en as SeedText, font: "georgia" },
+  merged: { label: "Merged cells", text: en as SeedText, font: "georgia" },
 }
 export type Language = keyof typeof LANGUAGES
 
@@ -78,6 +80,8 @@ export function buildSeedDoc(lang: Language = "en"): Node {
   if (lang === "table") return buildTableDoc()
   if (lang === "list") return buildListDoc()
   if (lang === "nested") return buildNestedDoc()
+  if (lang === "format") return buildFormatDoc()
+  if (lang === "merged") return buildMergedDoc()
   const t = LANGUAGES[lang].text
   const children: Node[] = []
 
@@ -247,5 +251,169 @@ function buildNestedDoc(): Node {
     else children.push(next())
   })
   children.push(schema.nodes.pageBreak.create(), heading(2, e.afterBreak.title), para(e.afterBreak.paras[0]))
+  return schema.nodes.doc.create({ font: "georgia" }, children)
+}
+
+/** Line heights, block spacing, underline, highlight and colour, citations, template variables, aligned tables and list items in their own font. */
+export function buildFormatDoc(): Node {
+  const e = en as SeedText
+  const paras = [...e.sections.flatMap((s) => s.paras), ...e.afterBreak.paras, ...e.afterBreak.subParas]
+  let k = 0
+  const words = (n = 0) => {
+    const p = paras[k++ % paras.length]
+    return n ? p.split(" ").slice(0, n).join(" ") : p
+  }
+  const { underline, highlight, textColor } = schema.marks
+  const p = (attrs: Record<string, unknown> | null, ...inlines: (string | Node)[]) =>
+    schema.nodes.paragraph.create(attrs, inlines.map((i) => (typeof i === "string" ? schema.text(i) : i)))
+  const cite = (str: string, marks: Mark[] = []) => schema.nodes.citation.create({ text: str }, null, marks)
+  const variable = (name: string, marks: Mark[] = []) => schema.nodes.templateVariable.create({ name }, null, marks)
+  const marked = (n: number, ...marks: Mark[]) => schema.text(words(n), marks)
+  const cell = (colwidth: number | null, ...blocks: Node[]) => schema.nodes.tableCell.create(colwidth ? { colwidth: [colwidth] } : null, blocks)
+  const row = (...cells: Node[]) => schema.nodes.tableRow.create(null, cells)
+  const narrow = (align: string) =>
+    schema.nodes.table.create(
+      { align },
+      [0, 1, 2].map(() => row(cell(140, p(null, words(3))), cell(180, p({ lineHeight: 2 }, words(9)))))
+    )
+  const cited = (attrs: Record<string, unknown> | null = null) =>
+    p(
+      attrs,
+      words(18) + " ",
+      cite("State of Example v. A. Person and Others, (2020) 4 SCC 123"),
+      " " + words(22) + " ",
+      variable("case_number"),
+      " " + words(12) + " ",
+      cite("Example Corporation Ltd. v. Union of Example, AIR 2019 SC 4567", [m.strong()]),
+      ", " + words(20) + " ",
+      variable("petitioner_name", [m.size(20)]),
+      " " + words(25)
+    )
+
+  const children: Node[] = [heading(1, e.title), p(null, e.intro.join(""))]
+  for (const lineHeight of [1, 1.15, 2]) children.push(p({ lineHeight }, words()), p({ lineHeight, align: "justify" }, words()))
+  children.push(
+    schema.nodes.heading.create({ level: 2, lineHeight: 2, spaceBefore: 30, spaceAfter: 20 }, text(e.sections[0].title)),
+    p({ spaceBefore: 24, spaceAfter: 0 }, words()),
+    p({ spaceBefore: 0, spaceAfter: 30, lineHeight: 1.15 }, words()),
+    p(null, marked(12, underline.create()), " ", marked(14, highlight.create()), " ", marked(10, textColor.create({ color: "#c5221f" })), " ", marked(16, underline.create(), highlight.create({ color: "#b5f5c8" }), m.strong()), " " + words()),
+    cited(),
+    cited({ lineHeight: 2, align: "justify" }),
+    narrow("left"),
+    narrow("center"),
+    narrow("right")
+  )
+  e.sections.slice(1).forEach((section, i) => {
+    children.push(heading(2, section.title), cited(i % 2 ? { lineHeight: 1.15 } : null))
+    children.push(ol([item(cited({ spaceAfter: 18 }), ul([item(p({ lineHeight: 2 }, words())), item(cited())])), item(p({ spaceBefore: 12 }, words()), narrow("center"))]))
+    children.push(p({ lineHeight: i % 2 ? 1 : 2, spaceBefore: 6 * i }, words()), p(null, words()))
+  })
+  const fontItem = (attrs: Record<string, unknown>, ...blocks: Node[]) => schema.nodes.listItem.create(attrs, blocks)
+  const mono = '"Courier New", Courier, monospace'
+  const sans = "Arial, Helvetica, sans-serif"
+  // An item's font reaches its paragraphs, the items nested in it and a table's cells; a heading keeps its own size.
+  children.push(
+    ul([
+      fontItem({ fontSize: 24 }, p(null, words(30)), ol([item(p(null, words(24))), fontItem({ fontSize: 12, fontFamily: sans }, p(null, words(40)))])),
+      fontItem({ fontSize: 13, fontFamily: mono }, p(null, marked(8, m.size(20)), " " + words(20) + " ", marked(6, schema.marks.fontFamily.create({ family: FONTS.georgia.family }), m.strong())), cited()),
+      fontItem({ fontFamily: sans }, p({ lineHeight: 2 }, words(26)), schema.nodes.heading.create({ level: 3 }, text(words(12))), narrow("left")),
+      fontItem({ fontSize: 20 }, p(null, words(3)), narrow("right")),
+    ])
+  )
+  // Citations are plain inline text: they wrap like the words around them, and are one position, so no page starts inside one.
+  const longCite = "In re: The Consolidated Appeals of the Example Municipal Corporation, the Example Development Authority and Others v. The Residents' Welfare Association of Example Nagar and Others, Civil Appeal Nos. 1234-1240 of 2019, (2021) 7 SCC 456"
+  children.push(
+    heading(2, "Citations"),
+    p(null, words(14) + " ", cite(longCite), " " + words(16)),
+    p({ lineHeight: 2 }, words(5) + " ", cite("A. Person v. State of Example, (2018) 2 SCC 99", [m.strong(), m.size(22)]), " " + words(30)),
+    p(null, cite(longCite, [m.strong(), m.size(22)]), " " + words(12)),
+    ul([
+      item(p(null, words(8) + " ", cite(longCite), " " + words(8))),
+      item(p({ lineHeight: 2 }, cite(longCite, [m.em()]), " " + words(6))),
+      item(
+        p(null, words(4)),
+        schema.nodes.table.create(null, [
+          row(cell(140, p(null, cite("A v. B, (2020) 1 SCC 1"))), cell(180, p(null, words(3) + " ", cite(longCite))), cell(null, p({ lineHeight: 2 }, words(6) + " ", cite("C v. D, AIR 2001 SC 12", [m.strong(), m.size(22)]), " " + words(8)))),
+        ])
+      ),
+    ]),
+    p(null, words())
+  )
+  return schema.nodes.doc.create({ font: "georgia" }, children)
+}
+
+/** Tables with merged cells: across rows, across columns, both at once, nested and overlapping spans, a merged cell taller than its rows, and one in a list. */
+export function buildMergedDoc(): Node {
+  const e = en as SeedText
+  const { table, tableRow, tableCell, paragraph, heading, orderedList, listItem } = schema.nodes
+  const all = e.sections.flatMap((s) => s.paras).join(" ").split(" ")
+  let at = 0
+  const words = (n: number) => {
+    at = (at + 7) % (all.length - n)
+    return all.slice(at, at + n).join(" ")
+  }
+  const p = (s: string) => paragraph.create(null, text(s))
+  const cell = (n: number, attrs: Record<string, unknown> | null = null) => tableCell.create(attrs, p(words(n)))
+  const row = (...cells: Node[]) => tableRow.create(null, cells)
+  const plain = (n: number) => Array.from({ length: n }, (_, i) => row(cell(2), cell(6 + (i % 5) * 4), cell(10)))
+
+  // Rows joined in threes by the first column, between runs of plain rows.
+  const matters = table.create(null, [
+    ...plain(2),
+    ...Array.from({ length: 8 }, (_, i) => [
+      row(cell(3, { rowspan: 3 }), cell(8 + i * 3), cell(12)),
+      row(cell(14), cell(5)),
+      row(cell(6), cell(18 + i * 2)),
+      ...plain(1),
+    ]).flat(),
+  ])
+  const across = table.create(null, [row(cell(4), cell(4), cell(4)), row(cell(30, { colspan: 2 }), cell(8)), row(cell(40, { colspan: 3 })), row(cell(5), cell(22, { colspan: 2 }))])
+  const block = table.create(null, [
+    row(cell(60, { rowspan: 2, colspan: 2 }), cell(4)),
+    row(cell(4)),
+    row(cell(6), cell(6), cell(6)),
+  ])
+  // The merged cell is the tallest thing in its rows, so it stretches them.
+  const tall = table.create(null, [row(cell(120, { rowspan: 3 }), cell(2), cell(2)), row(cell(2), cell(2)), row(cell(2), cell(2)), row(cell(4), cell(4), cell(4))])
+  const nested = table.create(null, [
+    row(cell(50, { rowspan: 4 }), cell(30, { rowspan: 2 }), cell(5)),
+    row(cell(9)),
+    row(cell(4), cell(4)),
+    row(cell(12, { colspan: 2 })),
+  ])
+  // Two merged cells that each cover a row the other does not: one group of three rows.
+  const overlapping = table.create(null, [
+    row(cell(45, { rowspan: 2 }), cell(3), cell(3)),
+    row(cell(60, { rowspan: 2 }), cell(3)),
+    row(cell(3), cell(3)),
+    row(cell(3), cell(3), cell(3)),
+  ])
+  const chain = table.create(null, [
+    row(cell(40, { rowspan: 2 }), cell(3), cell(3)),
+    row(cell(55, { rowspan: 2 }), cell(3)),
+    row(cell(70, { rowspan: 2 }), cell(3)),
+    row(cell(3), cell(3)),
+  ])
+  // Overlapping, with rows of clearly unequal heights.
+  const uneven = table.create(null, [
+    row(cell(70, { rowspan: 2 }), cell(3), cell(40)),
+    row(cell(90, { rowspan: 2 }), cell(3)),
+    row(cell(3), cell(25)),
+    row(cell(3), cell(3), cell(3)),
+  ])
+  // The second row has no cell of its own.
+  const hollow = table.create(null, [row(cell(30, { rowspan: 2 }), cell(50, { rowspan: 2 })), row(), row(cell(3), cell(3))])
+
+  const children: Node[] = [heading.create({ level: 1 }, text(e.title)), p(e.intro.join(""))]
+  const add = (title: string, ...nodes: Node[]) =>
+    children.push(heading.create({ level: 2 }, text(title)), paragraph.create({ align: "justify" }, text(words(60))), ...nodes, p(words(90)))
+  add("Rows joined by a merged cell", matters)
+  add("Merged across columns", across)
+  add("Merged across rows and columns", block)
+  add("A merged cell taller than its rows", tall)
+  add("One merged cell inside another", nested)
+  add("Overlapping merged cells", overlapping, chain, uneven)
+  add("A row with no cell of its own", hollow)
+  add("In a list item", orderedList.create(null, [listItem.create(null, [p(words(20)), matters]), listItem.create(null, [p(words(30))])]))
   return schema.nodes.doc.create({ font: "georgia" }, children)
 }

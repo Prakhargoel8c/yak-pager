@@ -9,7 +9,8 @@ import type { Unit } from "../src/units"
 
 const geometry = pageGeometry(DEFAULT_MARGINS)
 const t = (s: string) => schema.text(s)
-const p = (s: string) => schema.nodes.paragraph.create(null, t(s))
+/** No space after: the fake heights below are whole, as when spacing was padding. */
+const p = (s: string) => schema.nodes.paragraph.create({ spaceAfter: 0 }, t(s))
 
 /** Answers from a table of heights by text, declining anything else. */
 function fake(heights: Record<string, MeasuredBlock>) {
@@ -78,7 +79,7 @@ describe("runPass", () => {
     const units = [0, 3, 6]
     expect(layout.breaks.map((b) => b.pos)).toEqual([units[1], units[2] + 1 + 5])
     expect(layout.pages.map((pg) => pg.opening)).toEqual([null, "between", "inside"])
-    expect(layout.pages.map((pg) => pg.start)).toEqual([0, 864 + 216, 2 * (864 + 216)])
+    expect(layout.pages.map((pg) => pg.start)).toEqual([0, 931 + 216, 2 * (931 + 216)])
     expect(layout.pages.map((pg) => pg.fill)).toEqual([800, 800, 400])
     expect(layout.geometry).toBe(geometry)
   })
@@ -88,7 +89,7 @@ describe("runPass", () => {
     const cache: MeasureCache = new WeakMap()
     const { m } = fake({ a: block(100), b: block(100), "": block(17) })
     const { layout } = runPass({ doc, geometry, measurers: [m], dirty: null, full: false, cache })
-    expect(layout.breaks).toEqual([{ pos: 4, remaining: 864 - 117 }])
+    expect(layout.breaks).toEqual([{ pos: 4, remaining: 931 - 117 }])
     expect(layout.pages[1].opening).toBe("between")
   })
 })

@@ -11,7 +11,8 @@ import { columnWidths, insertTable, tableColumns } from "../src/tables"
 import { TABLE } from "../src/typography"
 
 const { table, tableRow, tableCell, tableHeader, paragraph, doc } = schema.nodes
-const p = (s: string) => paragraph.create(null, schema.text(s))
+/** No space after: the fake heights below are whole, as when spacing was padding. */
+const p = (s: string) => paragraph.create({ spaceAfter: 0 }, schema.text(s))
 const cell = (s: string, attrs: Record<string, unknown> | null = null) => tableCell.create(attrs, p(s))
 const row = (...cells: PMNode[]) => tableRow.create(null, cells)
 const grid = (rows: string[][]) => table.create(null, rows.map((r) => row(...r.map((s) => cell(s)))))
@@ -84,18 +85,11 @@ describe("table units", () => {
     expect(single.map((x) => x.extra)).toEqual([TABLE.border + TABLE.tail])
   })
 
-  it("moves a table with a rowspan whole", () => {
-    const spanned = table.create(null, [row(cell("a", { rowspan: 2 }), cell("b")), row(cell("c"))])
-    const u = units(doc.create(null, [spanned]))
-    expect(u).toHaveLength(1)
-    expect(u[0].node.type).toBe(table)
-    expect(u[0].row).toBeUndefined()
-  })
 })
 
 describe("paginating table rows", () => {
   const geometry = pageGeometry(DEFAULT_MARGINS)
-  const heights: Record<string, number> = { intro: 700, h1h2: 40, ab: 100, cd: 100, ef: 30 }
+  const heights: Record<string, number> = { intro: 767, h1h2: 40, ab: 100, cd: 100, ef: 30 }
   const fake: Measurer = {
     measure: (u) => ({ height: heights[u.node.textContent] ?? 0, splitCandidates: null }),
     invalidate() {},
@@ -107,21 +101,21 @@ describe("paginating table rows", () => {
     const t = grid([["h1", "h2"], ["a", "b"], ["c", "d"], ["e", "f"]])
     const d = doc.create(null, [p("intro"), t])
     const { layout } = run(d)
-    // 700 + (40 + 1) + 100 = 841 fits in 864; the next row (100) does not.
+    // 767 + (40 + 1) + 100 = 908 fits in 931; the next row (100) does not.
     const thirdRow = units(d)[3]
-    expect(layout.breaks).toEqual([{ pos: thirdRow.at, remaining: 864 - 841 }])
+    expect(layout.breaks).toEqual([{ pos: thirdRow.at, remaining: 931 - 908 }])
     expect(d.resolve(layout.breaks[0].pos).parent.type).toBe(table)
-    expect(layout.pages.map((pg) => pg.fill)).toEqual([841, 100 + 30 + TABLE.tail])
+    expect(layout.pages.map((pg) => pg.fill)).toEqual([908, 100 + 30 + TABLE.tail])
     expect(layout.pages[1].opening).toBe("between")
   })
 
   it("a first row that does not fit moves the whole table", () => {
-    heights.intro = 850
+    heights.intro = 917
     const d = doc.create(null, [p("intro"), grid([["h1", "h2"], ["a", "b"]])])
     const { layout } = run(d)
     expect(layout.breaks.map((b) => b.pos)).toEqual([units(d)[1].pos])
     expect(d.resolve(layout.breaks[0].pos).parent.type).toBe(doc)
-    heights.intro = 700
+    heights.intro = 767
   })
 })
 

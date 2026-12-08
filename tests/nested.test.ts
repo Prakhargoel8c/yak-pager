@@ -11,7 +11,8 @@ import { buildSeedDoc } from "../src/seed"
 import { LIST, TABLE } from "../src/typography"
 
 const { doc, paragraph, bulletList, orderedList, listItem, table, tableRow, tableCell } = schema.nodes
-const p = (s = "") => paragraph.create(null, s ? schema.text(s) : [])
+/** No space after: the fake heights below are whole, as when spacing was padding. */
+const p = (s = "") => paragraph.create({ spaceAfter: 0 }, s ? schema.text(s) : [])
 const li = (...blocks: PMNode[]) => listItem.create(null, blocks)
 const ul = (...items: PMNode[]) => bulletList.create(null, items)
 const ol = (...items: PMNode[]) => orderedList.create(null, items)
@@ -56,16 +57,16 @@ describe("a table inside a list item", () => {
   })
 
   it("breaks between its rows when one does not fit, the gap a row inside the item", () => {
-    const { layout } = run(d, { intro: block(700), one: block(24), two: block(24), h1h2: block(40), ab: block(100), cd: block(40), after: block(24) })
-    // 700 + 24 + 24 + (40 + 1) = 789; the next row (100) does not fit in 864.
-    expect(layout.breaks).toEqual([{ pos: rows[1].pos, remaining: 864 - 789 }])
+    const { layout } = run(d, { intro: block(767), one: block(24), two: block(24), h1h2: block(40), ab: block(100), cd: block(40), after: block(24) })
+    // 767 + 24 + 24 + (40 + 1) = 856; the next row (100) does not fit in 931.
+    expect(layout.breaks).toEqual([{ pos: rows[1].pos, remaining: 931 - 856 }])
     expect(breakSite(d, rows[1].pos)).toEqual({ inset: LIST.indent, columns: 2 })
     expect(layout.pages[1]).toMatchObject({ fill: 100 + 40 + TABLE.tail + 24, opening: "between" })
   })
 
   it("moves with its first row: the break falls before the table, inside the item", () => {
-    const { layout } = run(d, { intro: block(800), one: block(24), two: block(24), h1h2: block(40), ab: block(40) })
-    expect(layout.breaks).toEqual([{ pos: tablePos, remaining: 864 - 848 }])
+    const { layout } = run(d, { intro: block(867), one: block(24), two: block(24), h1h2: block(40), ab: block(40) })
+    expect(layout.breaks).toEqual([{ pos: tablePos, remaining: 931 - 915 }])
     expect(d.resolve(tablePos).parent.type).toBe(listItem)
     expect(breakSite(d, tablePos)).toEqual({ inset: LIST.indent, columns: 0 })
   })

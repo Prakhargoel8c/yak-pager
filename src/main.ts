@@ -8,6 +8,7 @@ import { TableView } from "./tables"
 import { baseKeymap } from "prosemirror-commands"
 import { history, undo, redo } from "prosemirror-history"
 import { buildSeedDoc, LANGUAGES } from "./seed"
+import { placeholder } from "./placeholder"
 import type { Language } from "./seed"
 import { paginationPlugin, paginationKey, requestFullRecompute, setMeasurer } from "./paginationPlugin"
 import type { MeasurerKind } from "./paginationPlugin"
@@ -15,10 +16,11 @@ import type { ReflowReport } from "./reflowAudit"
 import { compareWithDom } from "./measurers"
 import { typographyCSS } from "./typography"
 import { buildToolbar, insertPageBreak, insertHardBreak } from "./toolbar"
-import { buildPrintPreviewButtons } from "./printPreview"
+import { buildPrintPreviewButton } from "./printPreview"
 import { createDevPanel } from "./devPanel"
 import { installApiMeter } from "./apiMeter"
 import { FONTS, docFont } from "./fonts"
+import { PAGE_NUMBER_LOOK } from "./layout"
 import type { Layout, PageGeometry } from "./layout"
 import "./styles.css"
 
@@ -30,7 +32,8 @@ const lang: Language = langParam in LANGUAGES ? (langParam as Language) : "en"
 installApiMeter()
 
 const typography = document.createElement("style")
-typography.textContent = typographyCSS("#paper .ProseMirror", FONTS.georgia.family)
+typography.textContent = `${typographyCSS("#paper .ProseMirror", FONTS.georgia.family)}
+.gap-num, .paper-stack::before, .paper-stack::after { ${PAGE_NUMBER_LOOK} }`
 document.head.append(typography)
 
 const paperHost = document.getElementById("paper")!
@@ -64,6 +67,7 @@ const view = new EditorView(paperHost, {
       columnResizing({ View: TableView }),
       tableEditing(),
       paginationPlugin({ onReflow, measurer }),
+      placeholder(),
     ],
   }),
   // Kruti Dev text is ASCII underneath: spellcheck would flag every word and autocorrect rewrite keystrokes.
@@ -81,7 +85,7 @@ const view = new EditorView(paperHost, {
 })
 
 toolbar = buildToolbar(view, document.getElementById("toolbar")!)
-buildPrintPreviewButtons(view, document.getElementById("toolbar")!)
+buildPrintPreviewButton(view, document.getElementById("toolbar")!)
 document.getElementById("toolbar")!.append(measurerSelect(), languageSelect())
 panel.attach(view)
 

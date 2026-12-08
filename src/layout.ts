@@ -9,15 +9,23 @@
  *
  * Flow coordinates (y=0 is the first content pixel of page 1):
  *   page k content:   [start_k, start_k + contentH)
- *   sheet k:          [start_k - top, start_k - top + SHEET_H)
+ *   sheet k:          [start_k - top - header, start_k - top - header + SHEET_H)
+ * header and footer are the band reserved for the page number, on its side only.
  *
  * applyGeometry is the only writer of the geometry CSS variables.
  */
 import type { PageBreak } from "./solver"
 
 export const PX_PER_IN = 96
-export const SHEET_W = 8.5 * PX_PER_IN // 816
-export const SHEET_H = 11 * PX_PER_IN // 1056
+/** A4 (210 × 297mm is 793.7 × 1122.5px) in whole px, so every column width is whole. */
+export const SHEET_W = 794
+export const SHEET_H = 1123
+/**
+ * A sheet's height on paper. Chrome's A4 page is 1122.56px, so a 1123px
+ * sheet would run a fraction of a pixel onto the next page and add one; in
+ * print media a sheet is this tall and clips (print CSS in printPreview.ts).
+ */
+export const PRINT_SHEET_H = 1122
 export const DESK_GAP = 24
 const BLEED = 8 // shadow room inside the SVG tile, each side
 const TILE_W = SHEET_W + 2 * BLEED
@@ -47,32 +55,75 @@ export function marginsOf(attr: unknown): Margins {
   return g
 }
 
+/** The document's `pageNumber` attr: the product's PageNumberLayout. */
+export interface PageNumber {
+  show: boolean
+  /** "3 of 12" instead of "3". */
+  showCount: boolean
+  showOnFirstPage: boolean
+  position: "TOP" | "BOTTOM" | null
+  alignment: "LEFT" | "CENTER" | "RIGHT" | null
+}
+
+export const DEFAULT_PAGE_NUMBER: PageNumber = { show: false, showCount: false, showOnFirstPage: false, position: null, alignment: null }
+
+/** Height reserved out of the text area for the page number, on its side of every page. */
+export const PAGE_NUMBER_BAND = 30
+
+/** The setting a document's attr asks for, or the default for a malformed value. */
+export function pageNumberOf(attr: unknown): PageNumber {
+  const n = attr as Partial<PageNumber> | null
+  if (!n || ![n.show, n.showCount, n.showOnFirstPage].every((v) => typeof v === "boolean")) return DEFAULT_PAGE_NUMBER
+  if (![null, "TOP", "BOTTOM"].includes(n.position as string | null) || ![null, "LEFT", "CENTER", "RIGHT"].includes(n.alignment as string | null)) return DEFAULT_PAGE_NUMBER
+  return n as PageNumber
+}
+
+/** The number page `page` (from 1) of `count` shows, or null for none. The editor's CSS generates the same from data-num; print writes this on the sheet. */
+export function pageLabel(n: PageNumber, page: number, count: number): string | null {
+  if (!n.show || n.position == null || (page === 1 && !n.showOnFirstPage)) return null
+  return n.showCount ? `${page} of ${count}` : String(page)
+}
+
+/** How a page number looks, in the editor's slots and on the print sheets alike. */
+export const PAGE_NUMBER_LOOK = `position: absolute; box-sizing: border-box; height: ${PAGE_NUMBER_BAND}px; align-items: flex-start; font: 16px/28px Arial, sans-serif; letter-spacing: normal; white-space: nowrap; color: #1f2328; pointer-events: none; user-select: none; -webkit-user-select: none;`
+
+export const pageNumberJustify = (n: PageNumber) => (n.alignment === "CENTER" ? "center" : n.alignment === "RIGHT" ? "flex-end" : "flex-start")
+
 /** In px. */
 export interface PageGeometry {
   top: number
   right: number
   bottom: number
   left: number
+  /** The page number's band, below the top margin or above the bottom one: 0 on the side without it. */
+  header: number
+  footer: number
   contentW: number
   contentH: number
-  /** Inter-page space at a break: bottom margin + desk gap + top margin. */
+  /** Inter-page space at a break: footer + bottom margin + desk gap + top margin + header. */
   band: number
+  pageNumber: PageNumber
 }
 
-export function pageGeometry(m: Margins): PageGeometry {
+export function pageGeometry(m: Margins, pageNumber: PageNumber = DEFAULT_PAGE_NUMBER): PageGeometry {
   const [top, right, bottom, left] = [m.top, m.right, m.bottom, m.left].map((v) => v * PX_PER_IN)
+  const header = pageNumber.show && pageNumber.position === "TOP" ? PAGE_NUMBER_BAND : 0
+  const footer = pageNumber.show && pageNumber.position === "BOTTOM" ? PAGE_NUMBER_BAND : 0
   return {
     top,
     right,
     bottom,
     left,
+    header,
+    footer,
     contentW: SHEET_W - left - right,
-    contentH: SHEET_H - top - bottom,
-    band: bottom + DESK_GAP + top,
+    contentH: SHEET_H - top - bottom - header - footer,
+    band: footer + bottom + DESK_GAP + top + header,
+    pageNumber,
   }
 }
 
-export const geometryOf = (docAttrs: Record<string, unknown>) => pageGeometry(marginsOf(docAttrs.margins))
+export const geometryOf = (docAttrs: Record<string, unknown>) => pageGeometry(marginsOf(docAttrs.margins), pageNumberOf(docAttrs.pageNumber))
 
 export interface Page {
   /** Flow y of the page's first content pixel. */
@@ -94,8 +145,19 @@ export const emptyLayout = (geometry: PageGeometry): Layout => ({
   pages: [{ start: 0, fill: 0, opening: null }],
 })
 
-/** Change-checked: an unchanged geometry writes nothing. */
+/** Change-checked: an unchanged geometry writes nothing. The page-number options are data attributes, which the CSS draws from. */
 export function applyGeometry(stack: HTMLElement, g: PageGeometry) {
+  const n = g.pageNumber
+  const data: Array<[string, string | null]> = [
+    ["pn", g.header ? "top" : g.footer ? "bottom" : null],
+    ["pnAlign", n.alignment === "CENTER" ? "center" : n.alignment === "RIGHT" ? "right" : null],
+    ["pnCount", n.showCount ? "" : null],
+    ["pnFirst", n.showOnFirstPage ? null : "hide"],
+  ]
+  for (const [name, v] of data) {
+    if (v == null) delete stack.dataset[name]
+    else if (stack.dataset[name] !== v) stack.dataset[name] = v
+  }
   const vars: Array<[string, number]> = [
     ["--sheet-w", SHEET_W],
     ["--bleed", BLEED],
@@ -105,6 +167,8 @@ export function applyGeometry(stack: HTMLElement, g: PageGeometry) {
     ["--margin-right", g.right],
     ["--margin-bottom", g.bottom],
     ["--margin-left", g.left],
+    ["--header-h", g.header],
+    ["--footer-h", g.footer],
     ["--content-h", g.contentH],
     ["--content-w", g.contentW],
     ["--band", g.band],
@@ -128,24 +192,38 @@ function setStyleIfChanged(el: HTMLElement, prop: "backgroundImage" | "backgroun
   if (el.style[prop] !== value) el.style[prop] = value
 }
 
-/** One background layer per page at its start, plus stack padding to complete the last sheet. Change-checked. */
+/**
+ * One background layer per page at its start, plus stack padding to complete
+ * the last sheet. The page count is one attribute (the last page's own
+ * number) and, when numbers read "k of N", one variable every gap's label
+ * reads; --last-footer is the flow y of the last page's footer band, which
+ * no gap draws. Change-checked.
+ */
 export function paintSheets(stack: HTMLElement, layout: Layout) {
   const { pages, geometry: g } = layout
   const image = Array(pages.length).fill(`url("${SHEET_URI}")`).join(", ")
   const position = pages.map((p) => `0px ${p.start}px`).join(", ")
   const fillLast = pages[pages.length - 1]?.fill ?? 0
-  const paddingBottom = Math.max(0, g.bottom + g.contentH + BLEED - fillLast)
+  const paddingBottom = Math.max(g.footer ? g.footer + g.bottom + BLEED : 0, g.footer + g.bottom + g.contentH + BLEED - fillLast)
   setStyleIfChanged(stack, "backgroundImage", image)
   setStyleIfChanged(stack, "backgroundPosition", position)
   setStyleIfChanged(stack, "paddingBottom", `${paddingBottom}px`)
+  const count = String(pages.length)
+  if (stack.dataset.pages !== count) stack.dataset.pages = count
+  const of = g.pageNumber.showCount && (g.header || g.footer) ? `"${count}"` : ""
+  if (stack.style.getPropertyValue("--page-count") !== of) stack.style.setProperty("--page-count", of)
+  const last = pages[pages.length - 1]
+  const lastFooter = g.footer ? `${last.start + Math.max(last.fill, g.contentH)}px` : ""
+  if (stack.style.getPropertyValue("--last-footer") !== lastFooter) stack.style.setProperty("--last-footer", lastFooter)
 }
 
 /**
  * The gap widget. Its children sit at fixed offsets below the ragged bottom,
  * so a pooled element's internals never change when its break moves; between
- * two table rows it is a <tr> with one cell spanning the table. The page
- * number is drawn by CSS from data-num, so a selection across a page boundary
- * never picks it up.
+ * two table rows it is a <tr> with one cell spanning the table. It holds
+ * the footer slot of the page above and the header slot of the page below;
+ * each number is drawn by CSS from data-num, so a selection across a page
+ * boundary never picks it up, and a pooled element's numbers never change.
  */
 export function makeGapDOM(pageIdx: number, row: boolean): HTMLElement {
   const el = document.createElement(row ? "tr" : "div")
@@ -154,10 +232,13 @@ export function makeGapDOM(pageIdx: number, row: boolean): HTMLElement {
   el.setAttribute("contenteditable", "false")
   const rule = document.createElement("div")
   rule.className = "gap-rule"
-  const num = document.createElement("div")
-  num.className = "gap-num"
-  num.dataset.num = String(pageIdx + 1)
-  ;(row ? el.appendChild(document.createElement("td")) : el).append(rule, num)
+  const slot = (side: "foot" | "head", page: number) => {
+    const num = document.createElement("div")
+    num.className = `gap-num gap-${side}`
+    num.dataset.num = String(page)
+    return num
+  }
+  ;(row ? el.appendChild(document.createElement("td")) : el).append(rule, slot("foot", pageIdx + 1), slot("head", pageIdx + 2))
   return el
 }
 
@@ -166,8 +247,8 @@ export function setGapColspan(row: HTMLElement, span: number) {
   if (cell.colSpan !== span) cell.colSpan = span
 }
 
-/** --push: the ragged space above the gap. --inset: how far inside a list it sits (its visuals reach back out). Change-checked. */
-export function setGapVar(widgetEl: HTMLElement, name: "--push" | "--inset", px: number) {
+/** --push: the ragged space above the gap. Change-checked. */
+export function setGapPush(widgetEl: HTMLElement, px: number) {
   const v = `${px}px`
-  if (widgetEl.style.getPropertyValue(name) !== v) widgetEl.style.setProperty(name, v)
+  if (widgetEl.style.getPropertyValue("--push") !== v) widgetEl.style.setProperty("--push", v)
 }

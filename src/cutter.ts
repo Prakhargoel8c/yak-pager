@@ -14,6 +14,8 @@ export interface Piece {
   continued: boolean
   /** How many levels deep it starts inside a cut (0: it starts whole). */
   continuation: number
+  /** How many levels deep it ends inside one. */
+  openEnd: number
 }
 
 /** Positions a page may start at: unit starts, and line starts inside a paragraph. */
@@ -46,6 +48,7 @@ export function cutPages(doc: PMNode, breaks: PageBreak[]): Piece[][] {
         node: i === 0 && slice.openStart > 0 ? reopen(n, doc.resolve(bounds[k]), 1, slice.openStart) : n,
         continued: i === nodes.length - 1 && slice.openEnd > 0,
         continuation: i === 0 ? slice.openStart : 0,
+        openEnd: i === nodes.length - 1 ? slice.openEnd : 0,
       }))
     )
   }

@@ -39,6 +39,18 @@ describe("cutPages", () => {
     expect(pages.map((pg) => pg[0].continued)).toEqual([true, true, false])
   })
 
+  it("a cut before an item's second block leaves the list and the item open on both pages", () => {
+    const { orderedList, listItem } = schema.nodes
+    const doc = schema.nodes.doc.create(null, [orderedList.create({ start: 4 }, [listItem.create(null, [p("first"), p("second")]), listItem.create(null, p("next"))])])
+    // doc > list (0) > item (1) > "first" (2..9) > "second" (9)
+    const pages = cutPages(doc, [{ pos: 9, remaining: 0 }])
+    expect(text(pages)).toEqual([["first"], ["secondnext"]])
+    expect(pages[0][0].openEnd).toBe(2)
+    expect(pages[1][0].continuation).toBe(2)
+    expect(pages[1][0].node.attrs.start).toBe(4)
+    expect(pages[1][0].openEnd).toBe(0)
+  })
+
   it("only splittable units are cut: a break inside a heading is ignored", () => {
     const doc = schema.nodes.doc.create(null, [schema.nodes.heading.create({ level: 1 }, t("a heading"))])
     expect(text(cutPages(doc, [{ pos: 4, remaining: 0 }]))).toEqual([["a heading"]])

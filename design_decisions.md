@@ -89,7 +89,7 @@ MEASURE for paragraphs and headings uses [Pretext](https://github.com/chenglou/p
 
 **Why:** the DOM path reads a Range rect for every word of every changed paragraph. Pretext needs one layout read per pass (the editor's content width); the rest is arithmetic over cached widths. It is also idempotent without the widget subtraction in `measure.ts`, because it never sees the widget.
 
-**What it models** (`src/pretextMeasure.ts`, with block styles from `src/typography.ts`, the table the editor's CSS is generated from): the editor font (read from the editor, so a Kruti Dev document measures in Kruti Dev), block sizes, unitless line-heights and paddings; `strong` as `font-weight: bolder`, `em`, the `fontSize` and `fontFamily` marks; `white-space: pre-wrap`; hard breaks, including the extra line a trailing one gets. Line heights follow CSS: each run's inline box sits on the baseline by its font's ascent and descent, and a line spans from the highest top to the lowest bottom, the block's strut included. A line mixing two fonts (Kruti Dev and Georgia) is therefore taller than either alone. Each font and size is probed once from a hidden element, which also picks up WebKit's whole-pixel line heights.
+**What it models** (`src/pretextMeasure.ts`, with block styles from `src/typography.ts`, the table the editor's CSS is generated from): the editor font (read from the editor, so a Kruti Dev document measures in Kruti Dev), block sizes and unitless line-heights (block spacing is margins, which the solver adds: point 8); `strong` as `font-weight: bolder`, `em`, the `fontSize` and `fontFamily` marks; `white-space: pre-wrap`; hard breaks, including the extra line a trailing one gets. Line heights follow CSS: each run's inline box sits on the baseline by its font's ascent and descent, and a line spans from the highest top to the lowest bottom, the block's strut included. A line mixing two fonts (Kruti Dev and Georgia) is therefore taller than either alone. Each font and size is probed once from a hidden element, which also picks up WebKit's whole-pixel line heights.
 
 **Kruti Dev.** Hindi documents can use Kruti Dev 010, the legacy font Indian courts type in. It is not a Unicode font: it draws Devanagari at Latin code points ("fd" is कि), so a user types ASCII on a Kruti keyboard layout and the editor stores and measures that ASCII in the Kruti Dev font. `src/kruti.ts` converts the Unicode Hindi seed to this encoding; Latin words keep Georgia through a `fontFamily` mark.
 
@@ -100,7 +100,7 @@ MEASURE for paragraphs and headings uses [Pretext](https://github.com/chenglou/p
 - Pretext finds line starts inside a whitespace-free token: after a hyphen (`non-|empty`, `re-|inserted`) or inside a long word or URL. The DOM path groups words with `/\S+/`, so it never sees those lines as split candidates.
 - On a line with a larger font, Pretext puts the line-box top 2–3px lower than the DOM path, which assumes every line has the first line's half-leading (the "off by the extra leading" noted above).
 
-**Caveats:** heights are only as right as the model in `pretextMeasure.ts`. Pretext doesn't model `font-variant-ligatures: none`, which the editor sets. No height differed on text with words like "first" and "fit", but that wasn't checked separately, and a font with more ligatures could wrap differently. The column is 640px, not the 624px `layout.ts` implies (`.paper-stack` is content-box), so the width is read from the editor instead of computed from constants.
+**Caveats:** heights are only as right as the model in `pretextMeasure.ts`. Pretext doesn't model `font-variant-ligatures: none`, which the editor sets. No height differed on text with words like "first" and "fit", but that wasn't checked separately, and a font with more ligatures could wrap differently. The column's width is read from the editor, not computed from constants; on A4 at 1in margins it is the 602px `layout.ts` gives.
 
 ---
 
@@ -114,7 +114,7 @@ The schema follows TipTap's table extension (`table` > `tableRow` > `tableCell` 
 
 - `table-layout: fixed` with a `<colgroup>` of whole-pixel widths. A resized column keeps its `colwidth`; the others share the rest of the column, rounded down, the last taking the remainder. The CSS computes the same numbers from `--content-w` (`round(down, …)`), so a margin change needs no JS. Auto layout sizes columns from content, which Pretext can't predict.
 - Separate borders (`border-spacing: 0`): every cell draws its right and bottom border, first-column cells their left, the table its top. Each row's height is then independent of where it sits, and the table's top border and the space below it are the first and last rows' `extra`, added by the pass outside the measure cache.
-- Blocks in a cell have no margin or padding; `vertical-align: top`; header cells are bold, which the cell style tells Pretext.
+- Blocks in a cell have no margin unless they set their own space before or after; `vertical-align: top`; header cells are bold, which the cell style tells Pretext.
 
 **The gap between two rows is a row.** The pooled widget for a break before a row is a `<tr>` with one cell spanning every column, placed in the `<tbody>` by the same `Decoration.widget`; its height is band + push like the block widget's. The row after it lands on the next page's content start, and an inset shadow draws its top border there. Print (`cutter.ts`) cuts the table into one table per page with the same rows.
 
@@ -137,15 +137,86 @@ Grid predicts as well as a fixed table and takes a gap just as cleanly, so the c
 
 The schema follows TipTap's list extensions: `bulletList` and `orderedList` (attr `start`) hold `listItem`s, whose content is `paragraph block*`. Editing is `prosemirror-schema-list`: Enter splits an item, Tab and Shift-Tab sink and lift it (in a table cell they still move between cells), `- ` and `1. ` start a list, and the toolbar's two list buttons wrap, switch or lift. `?lang=list` is the English seed as lists four levels deep; the Kruti Dev document carries a three-level list.
 
-**Every block in a list is a unit.** `units.ts` walks into lists, so a paragraph four levels deep is a splittable unit like any other: Pretext measures it at the column width less `LIST.indent` (24px, a whole number like the table columns) per level, and it breaks at a line boundary. A list adds no height of its own: lists, items and the blocks in them have no margins (`typography.ts`), the marker sits outside in the indent, and the space between items is the paragraphs' own bottom padding. A block that is an item's first content starts its unit at the item, and an item's list's first at the list, so a break before it falls before the item (or list): an item is never separated from its marker. The pass re-measures a block whose indent changed even when its node didn't (sinking an item can keep the paragraph's node).
+**Every block in a list is a unit.** `units.ts` walks into lists, so a paragraph four levels deep is a splittable unit like any other: Pretext measures it at the column width less `LIST.indent` (24px, a whole number like the table columns) per level, and it breaks at a line boundary. A list adds no height of its own: lists and items have no margin, padding or border (`typography.ts`), the marker sits outside in the indent, and the space between items is the paragraphs' own margins, collapsing through the items (point 8). A block that is an item's first content starts its unit at the item, and an item's list's first at the list, so a break before it falls before the item (or list): an item is never separated from its marker. The pass re-measures a block whose indent changed even when its node didn't (sinking an item can keep the paragraph's node).
 
-The gap widget is the same pooled element, wherever the break falls: between items it is a block inside the `<ul>`/`<ol>`, inside a paragraph it is the float. Its page rule and number reach back out to the sheet's edges by `--inset`, set from the number of lists around the break.
+The gap widget is the same pooled element, wherever the break falls: between items it is a block inside the `<ul>`/`<ol>`, inside a paragraph it is the float. Its page rule and number slots are placed sideways from the editor's box, not from the gap's (section 10), so they sit at the sheet's edges and over the text column however deep the break is.
 
 **Print** slices the document between breaks (`doc.slice`, with parents), so every list, item and paragraph a cut runs through is closed on one page and reopened on the next at the same depth. A reopened ordered list gets `start` = its start + the index of its first item there; an item cut in two hides its marker on the second page (`li-continued`), so numbers carry on and are never repeated.
 
 **Lists in table cells** make that row fall back to the DOM measurer (cells are measured block by block, and a list isn't modeled there). **Tables in list items** move whole, measured from the DOM.
 
 **Open:** a list nested in a table cell isn't Pretext-measured; a heading or rule in an item is atomic like at top level.
+
+---
+
+# 8. Block spacing is collapsing margins
+
+The product editor renders space before and after a block as `margin-top` and `margin-bottom`, and adjacent margins collapse: between two blocks the larger shows, not the sum. The prototype does the same, for the style table's defaults and the `spaceBefore` / `spaceAfter` attrs.
+
+**A measurement is the block's box.** Pretext and the DOM measurer both return the height without margins, so a cached height depends on the block alone. Each unit carries `before` and `after` (from `blockStyle`, read on every pass, never cached), and the solver puts `max(previous.after, next.before)` between two blocks as it stacks them.
+
+**At a page boundary** the DOM decides the rules, and the solver follows:
+
+- The first block on a page after a break has no `before`, as in Word at an automatic page break: its box starts at the page's content top. The gap widget has height, so the margin would not collapse away by itself; the generated CSS removes it: the element after a block gap, and the first block of the lists and items that start there (a `:first-child` chain through `ul`, `ol` and `li`), get `margin-top: 0`. The solver gives the first block placed on a page after a break no lead. The rule is structural (a sibling selector on the widget), so when a break moves the block gets its margin back with no write to it. A forced break is treated the same.
+- Page 1's first block keeps its `before`: no gap precedes it, and `.ProseMirror` is `display: flow-root`, so the margin stays inside.
+- The last block's `after` is dropped. Left alone it would sit between the block and the gap and push the gap (and the next page) down, so the generated CSS removes it: the element before a block gap, and the last block of the lists and items that end there (a `:last-child` chain through `ul`, `ol` and `li` only, never into a table), get `margin-bottom: 0`. The solver never counts a trailing `after`: it cannot cause a break, and `remaining` runs from the block's box.
+- A gap inside a paragraph is a float between two lines and a gap between two rows is a row: no margin touches either. The carried lines of a split paragraph get no `before`.
+
+**Where margins do not simply collapse between siblings:**
+
+- Lists: `ul`, `ol` and `li` have no margin, padding or border, so the browser collapses a block's margins through them. The space between any two consecutive units is then the same `max`, whatever the nesting; the model is the browser's, and nothing list-specific is needed.
+- Table cells keep margins inside: the first block's `before` and the last's `after` stay whole within the cell, and blocks in one cell collapse between themselves. `measureRows` adds exactly that. Blocks in a cell have no default margins, so this only shows with explicit attrs.
+- Tables, rules and page-break markers have no margins: a table's top border and tail, and a rule's padding, are part of their boxes as before.
+
+**Checked** by `pretext-compare` (every gap lands on its page start in every sample at every margin preset; a whole-document run with space before 24 and after 12 and two blocks in one cell) and `tests/spacing.test.ts`.
+
+**Print** follows the same rule: the first element of every sheet after the first drops its top margin through the same chain, so a paragraph cut across pages no longer repeats its space before.
+
+**Lists nest at most five levels** (`LIST_DEPTH` in `typography.ts`): the generated list rules reach that deep and no deeper.
+
+---
+
+# 9. Print is the document cut at the layout's breaks
+
+There is one print path. The document is cut at the live layout's breaks (`cutter.ts`) into one `<section class="sheet">` per page, a fixed A4 box (794 × 1123px) whose padding is the page margins plus the page number's band; `@page` is A4 with no margin, and every sheet but the last ends with a forced break. The preview's own document is what prints, so preview and printout are the same rendering, and the print engine never chooses where a page ends: a sheet holds exactly what the editor shows on that page, at the same offsets.
+
+**What a cut needs so the sheet renders like the page:**
+
+- A node the cut runs through is closed on one sheet and reopened on the next (sections 6 and 7): an item open at the start of a sheet hides its marker, whether the cut fell inside one of its blocks or between two of them; a table open there draws its top line on its first row.
+- The first block of every sheet after the first has no space before (section 8). The space after the last block needs no rule: the sheet's height is fixed.
+- The last line before a cut inside a paragraph is an interior line in the editor. In print the first half ends there, so a zero-height, full-width filler follows it (`.cut-here`): the line wraps as it does on screen, which keeps it justified and lets its trailing space hang. `text-align-last` would also stretch every line that ends in a hard break. The paragraph's lines sit in a span that carries its line height, so the filler line has none.
+- An empty paragraph, and one that ends in a hard break, get the trailing `<br>` ProseMirror gives them in the editor, or they would lose a line.
+- A list item has no line height of its own and every block sets its own (`typography.ts`, editor and print alike): the marker takes the item's line height, and one taller than the block's first line (a paragraph at line height 1 in an item at 1.5) pushed the block down 4px, which neither Pretext nor the solver counted.
+- The page number is drawn by CSS from `data-num` in its reserved band, as in the editor (section 10): it is never text in the document, and cannot be selected.
+- The sheet is `display: flow-root`, like the editor: with a top margin of 0 and no header band, page 1's first block would otherwise push its space before out through the sheet's top.
+
+**Paper is A4, and the sheet is a whole number of pixels.** A4 is 793.7 × 1122.5px; the sheet is 794 × 1123 so that every column width is whole (602, 698, 650 and 410px at the four margin presets) and Pretext wraps where the browser does. Chrome's A4 page is 1122.56px tall (it writes the PDF's MediaBox as 594.96 × 841.92pt, whole 300dpi dots), so a 1123px sheet is 0.44px taller than its paper. Left alone, anything that reaches the sheet's last pixel, and even the last block's unused bottom margin, is carried to an extra page. In print media a sheet is therefore 1122px tall with `overflow: hidden`: a box that clips is never broken across pages, and it is shorter than the paper whichever way the page size is rounded. The pixel row it clips is past the paper's edge anyway. The sheet is also 0.7px wider than the paper; nothing breaks sideways, the last 0.7px of the right margin is off the paper. A sheet that grows (below) is not clipped.
+
+**A page the editor overfills** (a row, or a group of merged rows, taller than a page: the only blocks that cannot be split) has no break to cut at. Its sheet grows instead of running over the next one, and prints on as many sheets of paper as it needs, each with the page margins (`box-decoration-break: clone`); where it goes from one sheet of paper to the next is the print engine's choice, the only place it has one. With numbers at the bottom it carries one, at its end; at the top, one at its start.
+
+**Checked** by `tests/print-check.mjs`, which every browser suite runs on every state it reaches (after each step in `e2e`, at each `report` in `pretext-compare`, and across samples, margin presets, edits and built documents in `npm run print`): sheet count, the words of every page and where each one sits (to 0.5px, against the live DOM, not the cutter), block boxes and table cells, markers and numbering, continued tables, page numbers and their bands, and the page count and page size of the PDF Chrome prints from the preview's document. `npm run print` also prints a sheet filled to its last pixel with no top or bottom margin. Unit tests cut every layout they compute (`tests/setup-print.ts`).
+
+**Open:** paper is A4 only (`SHEET_W`/`SHEET_H` in `layout.ts`); custom margins in steps of 0.05in give a fractional column; headers and footers with content of their own; row splitting, which would remove the overfull page.
+
+---
+
+# 10. Page numbers take a band out of the text area
+
+The setting is the product's `PageNumberLayout` (`show`, `showCount`, `showOnFirstPage`, `position`, `alignment`), stored as the doc's `pageNumber` attr like `margins`: one undoable step, off by default. `pageGeometry` turns it into a `header` or a `footer` of 30px (`PAGE_NUMBER_BAND`), never both, on every page including page 1 when page 1 shows no number; `contentH` is shorter by it and the inter-page `band` taller by it, so pages stay `SHEET_H + DESK_GAP` apart and the solver needs no change. Position alone moves breaks: top and bottom give the same ones, and alignment, the count and the first-page rule give none. Any change to the attr runs a full pass, like a margin change.
+
+**Where each number is drawn in the editor.** Every number is generated content (`::after`), never text, so it is not selected, copied, or in the document or its history.
+
+- The gap between pages k and k+1 holds two slots: the footer of page k and the header of page k+1. Their `data-num` is set once when the pooled element is made and never changes, because pooled gap i is always the gap after page i+1. CSS shows one slot or the other from `data-pn` on the stack.
+- Page 1's header and the last page's footer have no gap beside them. They are the stack's `::before` and `::after`: no elements at all. The header sits at the top margin; the footer at `--last-footer`, the flow y where the last page's text area ends.
+- The slots are absolutely positioned with no `top`, so each starts where its gap starts and is moved down by a margin (`--push`, plus the rest of the band for a header); sideways they are placed from the editor's box (`left: var(--margin-left)`, `width: var(--content-w)`). The gap itself is no longer positioned. A gap inside a list, a float inside a paragraph and a row inside a centred table all draw the number over the text column, and the dashed rule from sheet edge to sheet edge, with no per-gap inset.
+
+**What a reflow costs.** Nothing new per gap: a moved break is still one `insertBefore` and one `--push`. When the page count changes, the stack gets `data-pages` (the last page's own number, and the "only one page" case of the first-page rule) and `--last-footer`; with "k of N" it also gets `--page-count`, a string every label reads through `content: attr(data-num) " of " var(--page-count)`. So N reaches every label with one write and no gap is touched. A custom property on the stack is inherited, so the browser recomputes style for the editor's subtree on that write; it happens only when the count changes, and only with the count shown.
+
+**Print** draws the same band: the sheet's padding is margin plus band, and a `.page-num` in it carries the label in `data-num`. The look (`PAGE_NUMBER_LOOK` in `layout.ts`: an 11px sans-serif line centred in the 30px band) is one string used by both.
+
+**Checked** by the print check on every state every browser suite reaches (the label each page should read, once in the editor and once on the sheet, at the same place to 0.5px and in the band, drawn alike, over no word, no block of either side in the band), by `npm run print` for every position × alignment × count × first-page combination on four samples at three margin sets, one with no top or bottom margin, and by `tests/pageNumber.test.ts`.
+
+**Open:** the band is a constant; the number's font is the UI's, not the document's; a page the editor overfills shows its footer after its content, where the sheet grows to; `MIN_CONTENT_IN` is checked against the margins alone, so the smallest text area with a band is 66px.
 
 ---
 

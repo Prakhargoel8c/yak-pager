@@ -22,6 +22,7 @@ const OP_STYLES: Record<string, string> = {
   insertBefore: "op-move",
   create: "op-create",
   remove: "op-remove",
+  rewrap: "op-move",
   other: "op-other",
 }
 
@@ -93,6 +94,7 @@ export function createDevPanel(mount: HTMLElement): DevPanel {
         ["insertBefore", c.insertBefore],
         ["create", c.create],
         ["remove", c.remove],
+        ["rewrap", c.rewrap],
         ["other", c.other],
       ]
         .map(([k, n]) => `<span class="chip chip-${k}">${k} ${n}</span>`)

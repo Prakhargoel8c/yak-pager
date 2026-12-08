@@ -37,9 +37,10 @@ const childList = (target: unknown, added: unknown[] = [], removed: unknown[] = 
 const attribute = (target: unknown, attributeName: string, oldValue: string | null) =>
   ({ type: "attributes", target, attributeName, oldValue }) as unknown as MutationRecord
 
-const env = (created: unknown[] = []) => ({
+const env = (created: unknown[] = [], moved: unknown[] = []) => ({
   stack: stack as unknown as Node,
   created: new Set(created as Node[]),
+  moved: new Set(moved as Node[]),
 })
 
 describe("classify", () => {
@@ -105,5 +106,62 @@ describe("classify", () => {
     const { ops, counts } = classify([attribute(block, "style", null)], env())
     expect(counts).toMatchObject({ setAttribute: 0, other: 1 })
     expect(ops[0].text).toBe("attribute style on P")
+  })
+  it("mark wrappers rebuilt in the textblock whose gap moved are a rewrap", () => {
+    const p = el("p", { parent: editor })
+    const g = gap("0", p)
+    const strong = el("strong", { parent: p })
+    const records = [
+      childList(p, [], [g]),
+      childList(p, [], [el("strong", { parent: p })]),
+      childList(p, [strong]),
+      childList(strong, [el("span", { parent: strong })]),
+      childList(p, [el("span", { parent: p }), textNode()], [el("em", { parent: p })]),
+      childList(p, [g]),
+    ]
+    const { ops, counts } = classify(records, env())
+    expect(counts).toMatchObject({ insertBefore: 1, rewrap: 4, other: 0 })
+    expect(ops.filter((o) => o.kind === "rewrap")[0].text).toBe("childList -STRONG under P")
+  })
+
+  it("a break moved within a textblock rewraps it even when the gap's element stayed where it was", () => {
+    const p = el("p", { parent: editor })
+    const g = gap("0", p)
+    const records = [childList(p, [textNode()], [textNode()]), childList(p, [el("span", { parent: p })])]
+    expect(classify(records, env([], [g])).counts).toMatchObject({ insertBefore: 1, rewrap: 1, other: 0 })
+    expect(classify(records, env()).counts).toMatchObject({ insertBefore: 1, rewrap: 0, other: 1 })
+  })
+
+  it("a textblock that gains or loses its gap may rewrap too", () => {
+    const [gained, lost] = [el("h2", { parent: editor }), el("p", { parent: editor })]
+    const [fresh, gone] = [gap("1", gained), gap("2", lost)]
+    const records = [
+      childList(gained, [fresh]),
+      childList(gained, [el("u", { parent: gained })]),
+      childList(lost, [], [gone]),
+      childList(lost, [], [el("mark", { parent: lost })]),
+    ]
+    expect(classify(records, env([fresh])).counts).toMatchObject({ create: 1, remove: 1, rewrap: 2, other: 0 })
+  })
+
+  it("a wrapper rebuilt in a textblock whose gap did not move is other", () => {
+    const [moved, still] = [el("p", { parent: editor }), el("p", { parent: editor })]
+    const g = gap("0", moved)
+    const strong = el("strong", { parent: still })
+    const records = [childList(moved, [g], [g]), childList(still, [strong]), childList(strong, [el("span", { parent: strong })])]
+    expect(classify(records, env()).counts).toMatchObject({ insertBefore: 1, rewrap: 0, other: 2 })
+    expect(classify([childList(still, [], [strong])], env()).counts).toMatchObject({ rewrap: 0, other: 1 })
+  })
+
+  it("a gap moved between blocks excuses nothing, and only wrappers are excused", () => {
+    const g = gap("0")
+    const between = classify([childList(editor, [g], [g]), childList(editor, [el("span", { parent: editor })])], env())
+    expect(between.counts).toMatchObject({ rewrap: 0, other: 1 })
+
+    const p = el("p", { parent: editor })
+    const inline = gap("1", p)
+    p.attrs.style = "margin-top: 40px"
+    const records = [childList(p, [inline], [inline]), childList(p, [el("div", { parent: p })]), childList(p, [el("br", { parent: p })]), attribute(p, "style", null)]
+    expect(classify(records, env()).counts).toMatchObject({ rewrap: 0, other: 3 })
   })
 })

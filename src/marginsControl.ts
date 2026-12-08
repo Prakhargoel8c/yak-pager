@@ -41,9 +41,9 @@ export function buildMarginsControl(view: EditorView, run: (cmd: Command) => () 
   const sel = document.createElement("select")
   sel.title = "Page margins (top right bottom left)"
   sel.className = "margins-select"
-  for (const [key, p] of Object.entries(MARGIN_PRESETS)) sel.append(new Option(`Margins: ${p.label}`, key))
+  for (const [key, p] of Object.entries(MARGIN_PRESETS)) sel.append(new Option(p.label, key))
   // Shown, not chosen: the document's margins match no preset.
-  const current = new Option("Margins: Custom", "current")
+  const current = new Option("Custom", "current")
   current.disabled = true
   current.hidden = true
   sel.append(current, new Option("Custom…", "edit"))

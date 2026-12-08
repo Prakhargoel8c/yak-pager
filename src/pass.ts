@@ -13,8 +13,13 @@ import type { Block } from "./solver"
 import { units } from "./units"
 import type { Unit } from "./units"
 
-/** Measurements by Node identity, with the inset each was taken at: a block moved into or out of a list is re-measured. */
-export type MeasureCache = WeakMap<PMNode, MeasuredBlock & { inset: number }>
+/**
+ * Measurements by Node identity, with the inset each was taken at: a block
+ * moved into or out of a list is re-measured. A measurement is the block's
+ * box alone; the space between blocks is the solver's. A group of merged rows is keyed
+ * by its first row and re-measured whenever its table changes.
+ */
+export type MeasureCache = WeakMap<PMNode, MeasuredBlock & { inset: number; table: PMNode | null }>
 
 export interface PassInput {
   doc: PMNode
@@ -52,14 +57,15 @@ export function runPass({ doc, geometry, measurers, dirty, full, cache }: PassIn
   let measured = 0
   for (const u of all) {
     const inDirty = dirty != null && u.pos < dirty.to && u.end > dirty.from
+    const table = u.row && u.row.count > 1 ? u.row.table : null
     let m = cache.get(u.node)
-    if (full || m === undefined || inDirty || m.inset !== u.inset) {
-      m = { ...measure(measurers, u), inset: u.inset }
+    if (full || m === undefined || inDirty || m.inset !== u.inset || m.table !== table) {
+      m = { ...measure(measurers, u), inset: u.inset, table }
       cache.set(u.node, m)
       measured++
     }
     const splits = m.splitCandidates?.map((s) => ({ pos: u.contentStart + s.pos, height: s.height }))
-    blocks.push({ pos: u.pos, height: m.height + u.extra, splits })
+    blocks.push({ pos: u.pos, height: m.height + u.extra, before: u.before, after: u.after, splits })
     if (u.kind === "forced") forced.push(u.pos)
   }
   const t1 = performance.now()

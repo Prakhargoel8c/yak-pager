@@ -9,6 +9,7 @@ import type { Node as PMNode } from "prosemirror-model"
 import type { DOMOutputSpec } from "prosemirror-model"
 import type { Command } from "prosemirror-state"
 import { TextSelection } from "prosemirror-state"
+import { TableMap } from "prosemirror-tables"
 import type { NodeView, ViewMutationRecord } from "prosemirror-view"
 import { TABLE } from "./typography"
 
@@ -31,6 +32,22 @@ export function columnWidths(cols: (number | null)[], contentW: number): number[
   return cols.map((c) => c ?? (++seen === free ? last : share))
 }
 
+/**
+ * Whether every cell merged across rows in the group of `count` rows from
+ * `index` spans all of it. The group is then as tall as its rows or its
+ * tallest merged cell, whichever is more. A merged cell over only some of the
+ * rows makes the height depend on how, and in what order, the browser shares
+ * a tall cell's excess among its rows, which engines do not agree on.
+ */
+export function spansWholeGroup(table: PMNode, index: number, count: number): boolean {
+  const map = TableMap.get(table)
+  for (let i = index * map.width; i < (index + count) * map.width; i++) {
+    const { top, bottom } = map.findCell(map.map[i])
+    if (bottom - top > 1 && bottom - top < count) return false
+  }
+  return true
+}
+
 function columnCSS(cols: (number | null)[]): { table: string; cols: string[] } {
   const set = cols.reduce<number>((s, c) => s + (c ?? 0), 0)
   const free = cols.filter((c) => c == null).length
@@ -44,11 +61,28 @@ function columnCSS(cols: (number | null)[]): { table: string; cols: string[] } {
   }
 }
 
+const TABLE_ALIGN = ["left", "center", "right"]
+export const tableAlignOf = (v: unknown): string => (TABLE_ALIGN.includes(v as string) ? (v as string) : "left")
+
+/** Where a table narrower than its column sits. It never changes a height. */
+export function setTableAlign(align: string): Command {
+  return (state, dispatch) => {
+    const { $from } = state.selection
+    for (let d = $from.depth; d > 0; d--) {
+      const node = $from.node(d)
+      if (node.type.name !== "table") continue
+      dispatch?.(state.tr.setNodeMarkup($from.before(d), undefined, { ...node.attrs, align: tableAlignOf(align) }))
+      return true
+    }
+    return false
+  }
+}
+
 export function tableToDOM(node: PMNode): DOMOutputSpec {
   const css = columnCSS(tableColumns(node))
   return [
     "div",
-    { class: "tableWrapper" },
+    { class: "tableWrapper", "data-align": node.attrs.align },
     ["table", { style: css.table }, ["colgroup", ...css.cols.map((w) => ["col", { style: `width: ${w}` }])], ["tbody", 0]],
   ]
 }
@@ -71,6 +105,7 @@ export class TableView implements NodeView {
 
   private render() {
     const css = columnCSS(tableColumns(this.node))
+    if (this.dom.dataset.align !== this.node.attrs.align) this.dom.dataset.align = this.node.attrs.align
     if (this.table.getAttribute("style") !== css.table) this.table.setAttribute("style", css.table)
     while (this.colgroup.children.length > css.cols.length) this.colgroup.lastChild!.remove()
     while (this.colgroup.children.length < css.cols.length) this.colgroup.append(document.createElement("col"))
@@ -88,7 +123,7 @@ export class TableView implements NodeView {
   }
 
   ignoreMutation(record: ViewMutationRecord) {
-    return record.type === "attributes" && (record.target === this.table || this.colgroup.contains(record.target))
+    return record.type === "attributes" && (record.target === this.dom || record.target === this.table || this.colgroup.contains(record.target))
   }
 }
 

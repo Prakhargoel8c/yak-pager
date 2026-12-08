@@ -1,7 +1,10 @@
 /**
  * The pure core: measured heights and positions in, page breaks out. No
  * DOM, no clocks, so the same input always gives the same breaks, which is
- * what keeps reflow idempotent. Blocks stack in order; a block with `splits`
+ * what keeps reflow idempotent. Blocks stack in order, the larger of one's
+ * `after` and the next's `before` between them; the first block on a page
+ * after a break has no `before` (page 1's keeps its own), and the last
+ * block's `after` is dropped, so it never fills the page or moves the next. A block with `splits`
  * breaks at the last line boundary that fits, else it is pushed whole; a
  * forced break ends its page after the marker, so two in a row give a blank
  * page (authorial intent).
@@ -17,7 +20,11 @@ export const MIN_CARRIED_LINES = 1
 
 export interface Block {
   pos: number
+  /** The block's box, margins left out. */
   height: number
+  /** Margin above and below; adjacent margins collapse to the larger. */
+  before?: number
+  after?: number
   /** One per visual line after the first, ascending by height; only splittable blocks carry them. */
   splits?: SplitCandidate[]
 }
@@ -66,7 +73,8 @@ export function solve(blocks: Block[], pageHeight: number, forcedBreaks: number[
   const breaks: PageBreak[] = []
   const pageStarts: number[] = [0]
   const fills: number[] = []
-  let h = 0 // fill of the current page
+  let h = 0 // fill of the current page: the bottom of its last box
+  let after: number | null = 0 // margin below that box; null at the top of a page after a break
   let start = 0 // flow y where the current page's content began
 
   for (let i = 0; i < blocks.length; i++) {
@@ -77,20 +85,22 @@ export function solve(blocks: Block[], pageHeight: number, forcedBreaks: number[
     let segPos = b.pos
     let segIdx = -1
     for (;;) {
+      const lead = segIdx >= 0 || after == null ? 0 : Math.max(after, b.before ?? 0)
       const rest = b.height - placed
-      if (h + rest <= pageHeight) {
-        h += rest
+      if (h + lead + rest <= pageHeight) {
+        h += lead + rest
         break
       }
 
-      const s = b.splits ? pickSplit(b.splits, segIdx, placed, pageHeight - h) : undefined
+      const s = b.splits ? pickSplit(b.splits, segIdx, placed, pageHeight - h - lead) : undefined
       if (s) {
-        const fill = h + (s.cand.height - placed)
+        const fill = h + lead + (s.cand.height - placed)
         breaks.push({ pos: s.cand.pos, remaining: pageHeight - fill })
         fills.push(fill)
         start += pageHeight + band
         pageStarts.push(start)
         h = 0
+        after = null
         placed = s.cand.height
         segPos = s.cand.pos
         segIdx = s.index
@@ -106,11 +116,13 @@ export function solve(blocks: Block[], pageHeight: number, forcedBreaks: number[
         start += Math.max(h, pageHeight) + band
         pageStarts.push(start)
         h = 0
+        after = null
         continue
       }
-      h += rest
+      h += lead + rest
       break
     }
+    after = b.after ?? 0
 
     if (forced.has(b.pos) && i + 1 < blocks.length) {
       breaks.push({ pos: blocks[i + 1].pos, remaining: Math.max(0, pageHeight - h) })
@@ -118,6 +130,7 @@ export function solve(blocks: Block[], pageHeight: number, forcedBreaks: number[
       start += Math.max(h, pageHeight) + band
       pageStarts.push(start)
       h = 0
+      after = null
     }
   }
   fills.push(h)

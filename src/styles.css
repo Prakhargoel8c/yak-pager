@@ -33,53 +33,181 @@ body {
   z-index: 20;
 }
 
-#toolbar button {
-  height: 32px;
-  padding: 0 12px;
-  border: 1px solid #c9ced7;
-  border-radius: 6px;
-  background: #fff;
-  font-size: 14px;
-  cursor: pointer;
-}
-#toolbar button:hover {
-  background: #f0f4f9;
-}
-#toolbar button.active {
-  background: #e1ecfe;
-  border-color: var(--accent);
-  color: #174ea6;
-}
-#toolbar select {
-  height: 32px;
-  border: 1px solid #c9ced7;
-  border-radius: 6px;
-  background: #fff;
-  font-size: 14px;
-}
-.tb-hint {
-  margin-left: auto;
-  font-size: 12px;
-  color: #6b7280;
+#formatbar {
+  position: fixed;
+  top: 52px;
+  left: 0;
+  right: 0;
+  height: 44px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 16px;
+  background: #ffffff;
+  border-bottom: 1px solid #c9ced7;
+  z-index: 19;
 }
 
-.margins-control {
-  position: relative;
+/* Sizes and colours follow the product's toolbar: 28px controls, 2px radius, indigo for what is on. */
+#toolbar > *,
+#formatbar > * {
+  flex-shrink: 0;
+}
+#toolbar button,
+#formatbar button,
+#toolbar select,
+#formatbar select {
+  height: 28px;
+  box-sizing: border-box;
+  border: 1px solid #e4e7ec;
+  border-radius: 2px;
+  background: #fff;
+  color: #303440;
+  font: inherit;
+  font-size: 14px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+#toolbar button,
+#formatbar button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px;
+}
+#toolbar select,
+#formatbar select {
+  padding: 0 4px 0 8px;
+}
+#toolbar button:hover,
+#formatbar button:hover,
+#toolbar select:hover,
+#formatbar select:hover {
+  background: #f2f4f7;
+}
+#toolbar button svg {
+  color: #5f6368;
+}
+#toolbar button.active {
+  background: #eef4ff;
+}
+#toolbar button.active svg {
+  color: #444ce7;
+}
+#toolbar select:disabled,
+#formatbar select:disabled {
+  color: #98a2b3;
+  background: #f9fafb;
+  cursor: default;
+}
+#toolbar :focus-visible,
+#formatbar :focus-visible {
+  outline: 2px solid #444ce7;
+  outline-offset: 1px;
+}
+.tb-seg {
+  display: flex;
+  border: 1px solid #e4e7ec;
+  border-radius: 2px;
+  overflow: hidden;
+}
+#toolbar .tb-seg button {
+  width: 32px;
+  height: 26px;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+}
+#toolbar .print-preview {
+  margin-left: auto;
+}
+/* Page setup dialog: margins and page numbers. */
+.page-setup {
+  width: 320px;
+  padding: 20px;
+  border: 1px solid #e4e7ec;
+  border-radius: 8px;
+  box-shadow: 0 12px 32px rgba(31, 35, 40, 0.24);
+  color: #303440;
+  font-size: 14px;
+}
+.page-setup::backdrop {
+  background: rgba(31, 35, 40, 0.35);
+}
+.page-setup h2 {
+  margin: 0 0 16px;
+  font-size: 16px;
+}
+.page-setup h3 {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #667085;
+}
+.page-setup section {
+  margin-bottom: 20px;
+}
+.page-setup select,
+.page-setup input[type="number"],
+.page-setup button {
+  height: 28px;
+  box-sizing: border-box;
+  border: 1px solid #e4e7ec;
+  border-radius: 2px;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+}
+.page-setup select {
+  width: 100%;
+  padding: 0 8px;
+}
+.page-setup button {
+  padding: 0 12px;
+  cursor: pointer;
+}
+.page-setup button:hover {
+  background: #f2f4f7;
+}
+#formatbar .page-setup button[type="submit"],
+#formatbar .page-setup-done {
+  border-color: #444ce7;
+  background: #444ce7;
+  color: #fff;
+}
+#formatbar .page-setup button[type="submit"]:hover,
+#formatbar .page-setup-done:hover {
+  background: #3538cd;
+}
+#formatbar .page-setup-done {
+  margin-left: auto;
+}
+#formatbar .page-setup button {
+  justify-content: center;
+}
+.margins-control,
+.pn-control {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.pn-control label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.pn-control.pn-off label {
+  color: #98a2b3;
 }
 .margins-pop {
-  position: absolute;
-  top: 40px;
-  left: 0;
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 8px;
-  width: 260px;
-  padding: 12px;
-  background: #fff;
-  border: 1px solid #c9ced7;
-  border-radius: 8px;
-  box-shadow: 0 4px 16px rgba(31, 35, 40, 0.18);
-  font-size: 13px;
 }
 .margins-pop[hidden] {
   display: none;
@@ -87,13 +215,10 @@ body {
 .margins-pop label {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
 }
 .margins-pop input {
-  width: 56px;
-  height: 28px;
-  border: 1px solid #c9ced7;
-  border-radius: 6px;
+  width: 64px;
   padding: 0 6px;
 }
 .margins-error {
@@ -106,7 +231,7 @@ body {
 /* ---------- the paper ---------- */
 
 #app {
-  padding-top: 84px; /* toolbar */
+  padding-top: 128px; /* toolbar + format bar */
   margin-right: 372px; /* dev panel */
 }
 
@@ -114,21 +239,23 @@ body {
   /* Content box = one sheet. The side padding is the tile's bleed: the tile is
      painted from the padding edge, so its sheet starts at the content edge,
      and padding-top puts background layer k at the solver's pageStarts[k]. */
+  position: relative;
   width: var(--sheet-w);
   margin: 24px auto;
-  padding: calc(var(--margin-top) + var(--bleed)) var(--bleed) 0; /* JS sets padding-bottom */
+  padding: calc(var(--margin-top) + var(--header-h) + var(--bleed)) var(--bleed) 0; /* JS sets padding-bottom */
   box-sizing: content-box;
   background-repeat: no-repeat;
   background-size: var(--tile-w) var(--tile-h);
   background-color: transparent;
 }
 
-/* Horizontal padding is the page margin. No vertical padding, border or block
-   margins: the flow must start at the first page's content origin, and block
-   spacing lives inside the measured boxes (padding), beyond margin collapsing.
+/* Horizontal padding is the page margin. No vertical padding or border: the
+   flow must start at the first page's content origin. Block spacing is margins,
+   which collapse between blocks; flow-root keeps the first block's inside.
    Block typography is generated from src/typography.ts. */
 #paper .ProseMirror {
   position: relative;
+  display: flow-root;
   outline: none;
   padding: 0 var(--margin-right) 0 var(--margin-left);
   min-height: var(--content-h);
@@ -159,37 +286,91 @@ body {
 
 /* ---------- the gap widget ----------
    Its box is the whole inter-page space: the band plus --push, the ragged
-   space left on the page above. Its children are offset by the same --push,
-   so a pooled element's internals never change when its break moves. */
+   space left on the page above. Its children are absolute with no top: each
+   starts where the gap does and is moved down by a margin, and sideways it
+   is placed from the editor's box, so a gap in a list or an aligned table
+   still draws at the sheet's edges and over the text column. A pooled
+   element's internals never change when its break moves. The selectors
+   outweigh the margin reset on a table cell's children. */
 .page-gap {
-  position: relative;
   height: calc(var(--band) + var(--push, 0px));
   pointer-events: none;
   user-select: none;
   -webkit-user-select: none;
-  font-family: ui-sans-serif, system-ui, sans-serif;
 }
-.page-gap .gap-rule {
+#paper .ProseMirror .page-gap .gap-rule {
   position: absolute;
-  top: var(--push, 0px);
-  left: calc(-1 * var(--margin-left) - var(--inset, 0px));
-  right: calc(-1 * var(--margin-right));
+  left: 0;
+  right: 0;
+  margin-top: var(--push, 0px);
   border-top: 1px dashed rgba(26, 115, 232, 0.45);
 }
-.page-gap .gap-num {
-  position: absolute;
-  top: var(--push, 0px);
-  height: var(--margin-bottom);
-  left: calc(-1 * var(--margin-left) - var(--inset, 0px));
-  right: calc(-1 * var(--margin-right));
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 11px;
-  color: #6b7280;
+
+/* ---------- page numbers ----------
+   A number sits in the band reserved for it on its page: the footer slot of
+   the gap below the page or the header slot of the gap above it. Page 1's
+   header and the last page's footer have no gap beside them, so the stack
+   draws those two. Labels are generated content: data-num never changes on a
+   pooled gap, and the page count is one attribute and one variable on the
+   stack. The look is PAGE_NUMBER_LOOK (src/layout.ts), shared with print. */
+.gap-num,
+.paper-stack::before,
+.paper-stack::after {
+  display: none;
+  width: var(--content-w);
+  justify-content: flex-start;
 }
-.page-gap .gap-num::after {
+.gap-num {
+  left: var(--margin-left);
+}
+#paper .ProseMirror .page-gap .gap-foot {
+  margin-top: var(--push, 0px);
+}
+#paper .ProseMirror .page-gap .gap-head {
+  margin-top: calc(var(--push, 0px) + var(--band) - var(--header-h));
+}
+.gap-num::after {
   content: attr(data-num);
+}
+.paper-stack::before {
+  content: "1";
+  left: calc(var(--bleed) + var(--margin-left));
+  top: calc(var(--bleed) + var(--margin-top));
+}
+.paper-stack::after {
+  content: attr(data-pages);
+  left: calc(var(--bleed) + var(--margin-left));
+  top: calc(var(--bleed) + var(--margin-top) + var(--last-footer));
+}
+.paper-stack[data-pn-count] .gap-num::after {
+  content: attr(data-num) " of " var(--page-count);
+}
+.paper-stack[data-pn-count]::before {
+  content: "1 of " var(--page-count);
+}
+.paper-stack[data-pn-count]::after {
+  content: var(--page-count) " of " var(--page-count);
+}
+.paper-stack[data-pn-align="center"] .gap-num,
+.paper-stack[data-pn-align="center"]::before,
+.paper-stack[data-pn-align="center"]::after {
+  justify-content: center;
+}
+.paper-stack[data-pn-align="right"] .gap-num,
+.paper-stack[data-pn-align="right"]::before,
+.paper-stack[data-pn-align="right"]::after {
+  justify-content: flex-end;
+}
+.paper-stack[data-pn="bottom"] .gap-foot,
+.paper-stack[data-pn="top"] .gap-head,
+.paper-stack[data-pn="top"]::before,
+.paper-stack[data-pn="bottom"]::after {
+  display: flex;
+}
+.paper-stack[data-pn-first="hide"] .page-gap[data-page="0"] .gap-foot,
+.paper-stack[data-pn-first="hide"]::before,
+.paper-stack[data-pn-first="hide"][data-pages="1"]::after {
+  display: none;
 }
 
 /* Inside a paragraph the widget is a float: out of baseline layout, so the
@@ -203,10 +384,20 @@ body {
 
 /* Between two rows the widget is a row; its one cell adds nothing to its height. */
 #paper .ProseMirror tr.page-gap > td {
+  position: static;
   padding: 0;
   border: 0;
   background: none;
   box-shadow: none;
+}
+
+/* The empty-document hint (src/placeholder.ts): a zero-height float, so it adds nothing to the block's height. */
+#paper .ProseMirror .is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  height: 0;
+  color: #98a2b3;
+  pointer-events: none;
 }
 
 /* ---------- tables (prosemirror-tables) ---------- */
@@ -235,7 +426,7 @@ body {
 
 #panel {
   position: fixed;
-  top: 64px;
+  top: 108px;
   right: 12px;
   width: 348px;
   z-index: 15;

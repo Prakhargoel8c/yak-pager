@@ -10,7 +10,8 @@ import type { Measurer } from "../src/measurers"
 import { TABLE } from "../src/typography"
 
 const { doc, paragraph, orderedList, listItem, table, tableRow, tableCell } = schema.nodes
-const p = (s: string) => paragraph.create(null, schema.text(s))
+/** No space after: the fake heights below are whole, as when spacing was padding. */
+const p = (s: string) => paragraph.create({ spaceAfter: 0 }, schema.text(s))
 const li = (...blocks: PMNode[]) => listItem.create(null, blocks)
 const ol = (...items: PMNode[]) => orderedList.create(null, items)
 const grid = (...rows: string[]) => table.create(null, rows.map((s) => tableRow.create(null, tableCell.create(null, p(s)))))

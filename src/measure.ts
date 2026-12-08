@@ -1,5 +1,5 @@
 /**
- * The DOM measurer: a block's rendered height and, for a paragraph, its
+ * The DOM measurer: a block's rendered height (its box, margins left out) and, for a paragraph, its
  * line-boundary split candidates, read with Ranges. A paragraph that
  * straddles a page holds its gap widget between passes, so the widget's box
  * is subtracted from the height and from every line below it; re-measuring
@@ -129,10 +129,13 @@ function measureSplitCandidates(
     return off
   }
 
-  const leading = lines[0].top - pRect.top - widgetOffset(lines[0].top)
+  // Heights run from the block's box top; only the first line's half-leading comes off.
+  const leading = lines[0].top - pRect.top - widgetOffset(lines[0].top) - parseFloat(getComputedStyle(el).paddingTop)
   const out: SplitCandidate[] = []
   for (let i = 1; i < lines.length; i++) {
     const L = lines[i]
+    // An atom is one position, so a line that starts partway through one can't start a page.
+    if (L.firstWord.start > 0 && L.firstWord.node.parentElement?.closest("[data-atom]")) continue
     out.push({
       pos: view.posAtDOM(L.firstWord.node, L.firstWord.start) - contentStart,
       height: L.top - pRect.top - widgetOffset(L.top) - leading,

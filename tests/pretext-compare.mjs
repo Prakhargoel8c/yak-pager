@@ -3,17 +3,19 @@
  * block both ways in a real browser, on the seeds, stress blocks, Indic
  * text, Kruti Dev, margins, tables and lists, and fails on any height (to
  * 0.5px) or split candidate that differs. Requires google-chrome on PATH
- * (or CHROME=/path/to/chrome).
+ * (or CHROME=/path/to/chrome); PORT picks the preview port.
  */
 import { spawn } from "node:child_process"
 import { readFileSync } from "node:fs"
 import puppeteer from "puppeteer-core"
+import { makePrintCheck } from "./print-check.mjs"
 
 const INDIC = JSON.parse(readFileSync(new URL("./indic-samples.json", import.meta.url), "utf8"))
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-const server = spawn("npx", ["vite", "preview", "--port", "4180", "--strictPort"], { stdio: "ignore", detached: true })
+const PORT = process.env.PORT ?? "4180"
+const server = spawn("npx", ["vite", "preview", "--port", PORT, "--strictPort"], { stdio: "ignore", detached: true })
 await sleep(1500)
 const browser = await puppeteer.launch({
   executablePath: process.env.CHROME || "/usr/bin/google-chrome",
@@ -22,8 +24,20 @@ const browser = await puppeteer.launch({
 let failures = 0
 try {
   const page = await browser.newPage()
-  await page.goto("http://localhost:4180/", { waitUntil: "networkidle0" })
+  await page.goto(`http://localhost:${PORT}/`, { waitUntil: "networkidle0" })
   await sleep(1200)
+
+  // Every state measured below is also cut and printed (print-check.mjs): one line per state.
+  const printResults = []
+  const runPrintCheck = makePrintCheck({ browser, page, port: PORT, ok: (cond, label, detail = "") => printResults.push({ cond, label, detail }) })
+  const checkPrint = async (label) => {
+    printResults.length = 0
+    await runPrintCheck(label)
+    const bad = printResults.filter((x) => !x.cond)
+    console.log(`  ${bad.length === 0 ? "✓" : "✗"} ${label}: print matches the editor (${printResults.length} checks)`)
+    for (const x of bad) console.log(`      ✗ ${x.label}  — ${x.detail}`)
+    failures += bad.length
+  }
 
   // Split tops are judged against the browser itself (the paragraph cloned
   // and cut at the split), since the DOM path's half-leading assumption is
@@ -41,27 +55,51 @@ try {
       for (const d of result.diffs) {
         const pretext = new Map((d.pretext.splitCandidates ?? []).map((s) => [s.pos, s.height]))
         d.truth = {}
-        for (const s of d.dom.splitCandidates ?? []) {
-          if (!pretext.has(s.pos) || Math.abs(pretext.get(s.pos) - s.height) < 0.5) continue
+        d.sameLine = {}
+        /** The block cloned and cut at `pos`: as tall as the lines above `pos` when a line starts there, a line taller when `pos` is inside one. */
+        const cutAt = (s) => {
           const original = view.nodeDOM(d.offset)
           const clone = original.cloneNode(true)
+          // What the block inherits where it sits: a list item may set its own font.
+          host.style.fontFamily = getComputedStyle(original.parentElement).fontFamily
+          host.style.fontSize = getComputedStyle(original.parentElement).fontSize
           clone.style.width = `${original.getBoundingClientRect().width}px`
           clone.querySelectorAll(".page-gap").forEach((g) => g.remove())
           clone.style.marginTop = ""
           host.replaceChildren(clone)
           const walker = document.createTreeWalker(clone, NodeFilter.SHOW_TEXT)
           let seen = 0
+          // An inline atom is one document position, whatever text it shows.
           for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-            if (seen + n.data.length >= s.pos) {
+            const atom = n.parentElement.closest("[data-atom]")
+            const size = atom ? 1 : n.data.length
+            if (seen + size >= s.pos && !(atom && seen + size > s.pos)) {
               const cut = document.createRange()
-              cut.setStart(n, s.pos - seen)
+              if (atom) cut.setStartAfter(atom)
+              else cut.setStart(n, s.pos - seen)
               cut.setEndAfter(clone.lastChild)
               cut.deleteContents()
               break
             }
-            seen += n.data.length
+            if (atom && seen === s.pos) {
+              const cut = document.createRange()
+              cut.setStartBefore(atom)
+              cut.setEndAfter(clone.lastChild)
+              cut.deleteContents()
+              break
+            }
+            seen += size
           }
-          d.truth[s.pos] = clone.getBoundingClientRect().height - parseFloat(getComputedStyle(clone).paddingBottom)
+          return clone.getBoundingClientRect().height - parseFloat(getComputedStyle(clone).paddingBottom)
+        }
+        for (const s of d.dom.splitCandidates ?? []) {
+          if (pretext.has(s.pos)) {
+            if (Math.abs(pretext.get(s.pos) - s.height) >= 0.5) d.truth[s.pos] = cutAt(s)
+            continue
+          }
+          // The DOM path takes a token wrapped across two lines as a word of the first, so the line it starts is seen from its next word on. Pretext's start for that line is put to the browser.
+          const start = (d.pretext.splitCandidates ?? []).find((q) => q.pos < s.pos && Math.abs(q.height - s.height) < 0.5)
+          if (start) d.sameLine[s.pos] = { pos: start.pos, top: cutAt(start) }
         }
       }
       host.remove()
@@ -79,7 +117,9 @@ try {
       const dom = d.dom.splitCandidates ?? []
       let domOff = 0
       for (const s of dom) {
-        if (!pt.has(s.pos)) problems.push(`${where}: DOM line start at ${s.pos} (top ${s.height}px) missing from Pretext`)
+        const line = d.sameLine[s.pos]
+        if (!pt.has(s.pos) && line && Math.abs(line.top - s.height) < 0.5) notes.push(`${where}: the DOM path starts the line at ${s.pos}, inside it; the browser starts it at ${line.pos}, inside a token, where Pretext does`)
+        else if (!pt.has(s.pos)) problems.push(`${where}: DOM line start at ${s.pos} (top ${s.height}px) missing from Pretext`)
         else if (d.truth[s.pos] === undefined) continue
         else if (Math.abs(pt.get(s.pos) - d.truth[s.pos]) >= 0.5) problems.push(`${where}: line at ${s.pos} top ${d.truth[s.pos]} / pretext ${pt.get(s.pos)}`)
         else domOff++
@@ -93,6 +133,7 @@ try {
     for (const line of problems) console.log(`      ✗ ${line}`)
     for (const line of notes) console.log(`      · ${line}`)
     failures += problems.length
+    await checkPrint(label)
   }
 
   console.log("— seed document")
@@ -106,6 +147,7 @@ try {
     const strong = schema.marks.strong.create()
     const em = schema.marks.em.create()
     const size = (px) => schema.marks.fontSize.create({ size: px })
+    const mono = schema.marks.fontFamily.create({ family: '"Courier New", Courier, monospace' })
     const p = (attrs, ...content) => schema.nodes.paragraph.create(attrs, content)
     const br = () => schema.nodes.hard_break.create()
     const h = (level, ...content) => schema.nodes.heading.create({ level }, content)
@@ -121,6 +163,8 @@ try {
       h(1, t("A heading with "), t("emphasis", em), t(" that is long enough to wrap onto a second line in the column")),
       h(3, t("Strong inside a semibold heading", strong)),
       p({ align: "justify" }, t("Justified text stretches the spaces on every line but the last, and it should not change where any line breaks, which is exactly what this paragraph checks against the browser. ".repeat(3))),
+      p(null, t("Every word of this paragraph is in a second font and a larger size, so no line holds a word in the document's own font at that size. ".repeat(2), size(28), mono)),
+      p(null, t("A second font at a smaller size, ", size(11), mono), t("then at a larger one, wrapping over several lines of the column with no other text between.", size(22), mono)),
       p(null, t("Spaces   kept   by   pre-wrap,    several   in   a   row,   between   words   that   wrap   across   the   column   edge   more   than   once   here.")),
     ]
     const tr = view.state.tr.insert(view.state.doc.content.size, blocks)
@@ -164,7 +208,7 @@ try {
   }
   // Web fonts load when text first uses them; wait for the full re-measure that triggers.
   const open = async (query) => {
-    await page.goto(`http://localhost:4180/${query}`, { waitUntil: "networkidle0" })
+    await page.goto(`http://localhost:${PORT}/${query}`, { waitUntil: "networkidle0" })
     await page.evaluate(() => Promise.all([document.fonts.load('16px "Kruti Dev"'), document.fonts.load("16px Gayathri", "മ")]))
     await sleep(1200)
   }
@@ -199,7 +243,7 @@ try {
   // The first pass after the switch measures in the fallback font; the full
   // pass the font load triggers must drop those widths and line boxes.
 
-  await page.goto("http://localhost:4180/", { waitUntil: "networkidle0" })
+  await page.goto(`http://localhost:${PORT}/`, { waitUntil: "networkidle0" })
   await sleep(800)
   await page.select('select[title="Document language"]', "hi")
   await page.evaluate(() => document.fonts.load('16px "Kruti Dev"'))
@@ -222,7 +266,7 @@ try {
   await report("Kruti Dev seed")
 
   console.log("— print preview of the Kruti Dev document")
-  await page.$eval(".preview-c", (el) => el.click())
+  await page.$eval(".print-preview", (el) => el.click())
   await page.waitForSelector("#print-modal:not(.pm-loading)")
   const print = await page.evaluate(async () => {
     const { view, layout } = window.__pager
@@ -366,7 +410,7 @@ try {
     ["wide", { top: 1, right: 2, bottom: 1, left: 2 }],
     ["edit", { top: 0.6, right: 0.5, bottom: 1.4, left: 1.25 }],
   ]
-  for (const lang of ["", "?lang=hi", "?lang=mixed", "?lang=ml", "?lang=table", "?lang=list", "?lang=nested"]) {
+  for (const lang of ["", "?lang=hi", "?lang=mixed", "?lang=ml", "?lang=table", "?lang=list", "?lang=nested", "?lang=format"]) {
     await open(lang)
     for (const [preset, m] of MARGINS) {
       await page.select(".margins-select", preset)
@@ -374,7 +418,7 @@ try {
         for (const side of ["top", "right", "bottom", "left"]) {
           await page.$eval(`.margins-pop input[name=${side}]`, (el, v) => (el.value = String(v)), m[side])
         }
-        await page.click(".margins-pop button[type=submit]")
+        await page.$eval(".margins-pop button[type=submit]", (el) => el.click())
       }
       await sleep(400)
       const errs = await page.evaluate((m) => {
@@ -404,16 +448,19 @@ try {
         let outside = 0
         while (walker.nextNode()) {
           range.selectNodeContents(walker.currentNode)
+          // A line height under the font's own box (1.15 in Georgia) leaves the glyph rect taller than its line: that excess is not on the page's account.
+          const over = (r) => Math.max(0, r.height - parseFloat(getComputedStyle(walker.currentNode.parentElement).lineHeight))
           for (const r of range.getClientRects()) {
             if (r.height === 0) continue
-            const k = starts.findLastIndex((s) => s <= r.top - origin + 0.5)
-            if (k < 0 || r.bottom - origin > starts[k] + contentH + 0.5) outside++
+            const k = starts.findLastIndex((s) => s <= r.top + over(r) - origin + 0.5)
+            if (k < 0 || r.bottom - over(r) - origin > starts[k] + contentH + 0.5) outside++
           }
         }
         if (outside) out.push(`${outside} text rects outside a page`)
         return out
       }, m)
       check(errs.length === 0, `${lang || "English"} margins ${preset === "edit" ? "custom" : preset}`, errs.slice(0, 4).join("; "))
+      await checkPrint(`${lang || "English"} margins ${preset === "edit" ? "custom" : preset}`)
     }
     await page.focus(".ProseMirror")
     for (let i = 0; i < MARGINS.length; i++) {
@@ -461,6 +508,7 @@ try {
     check(r.rows > 0 && r.worst < 0.5, `${label}: ${r.rows} rows, Pretext row heights match the DOM`, `worst ${r.worst.toFixed(2)}px`)
     check(r.between > 0, `${label}: ${r.between} page break(s) between table rows`)
     check(r.out.length === 0, `${label}: rows whole on their page, gaps land the next row on its page`, r.out.slice(0, 4).join("; "))
+    await checkPrint(label)
   }
 
   console.log("— Tables")
@@ -494,7 +542,7 @@ try {
 
   console.log("— print preview of the table document")
   await open("?lang=table")
-  await page.$eval(".preview-c", (el) => el.click())
+  await page.$eval(".print-preview", (el) => el.click())
   await page.waitForSelector("#print-modal:not(.pm-loading)")
   const printed = await page.evaluate(async () => {
     const { view, layout } = window.__pager
@@ -603,6 +651,7 @@ try {
       return { levels, splits, breaks: layout.breaks.map((b) => b.pos), out }
     })
     check(r.out.length === 0, `${label}: gaps land on the next page, no line leaves its page`, r.out.slice(0, 4).join("; "))
+    await checkPrint(label)
     return r
   }
   const rerun = async () => {
@@ -627,6 +676,312 @@ try {
   }
   await page.select(".margins-select", "normal")
   await sleep(400)
+
+  console.log("— Formatting: line height, spacing, marks, citations, template variables, aligned tables")
+  await open("?lang=format")
+  const formatted = await page.evaluate(() => {
+    const { view } = window.__pager
+    const out = { lineHeights: new Set(), spaced: 0, citations: 0, variables: 0, marks: new Set(), aligns: new Set(), declined: 0 }
+    view.state.doc.descendants((node) => {
+      if (node.attrs.lineHeight != null) out.lineHeights.add(node.attrs.lineHeight)
+      if (node.attrs.spaceBefore != null || node.attrs.spaceAfter != null) out.spaced++
+      if (node.type.name === "citation") out.citations++
+      if (node.type.name === "templateVariable") out.variables++
+      if (node.type.name === "table") out.aligns.add(node.attrs.align)
+      for (const mark of node.marks) out.marks.add(mark.type.name)
+    })
+    const pretext = window.__pager.compareWithDom().compared
+    let units = 0
+    view.state.doc.descendants((node) => {
+      if (node.isTextblock || node.type.name === "tableRow") units++
+      return node.type.name !== "tableRow"
+    })
+    return { ...out, lineHeights: [...out.lineHeights], marks: [...out.marks], aligns: [...out.aligns], pretext, units }
+  })
+  check(formatted.lineHeights.length >= 3 && formatted.spaced >= 4, "the seed sets line heights and block spacing", JSON.stringify(formatted.lineHeights))
+  check(formatted.citations >= 4 && formatted.variables >= 4, "the seed holds citations and template variables", `${formatted.citations} / ${formatted.variables}`)
+  check(["underline", "highlight", "textColor"].every((m) => formatted.marks.includes(m)), "the seed uses underline, highlight and colour")
+  check(formatted.aligns.length === 3, "tables are aligned left, centre and right", formatted.aligns.join())
+  check(formatted.pretext === formatted.units, "Pretext answers every block, none falls back to the DOM", `${formatted.pretext} of ${formatted.units}`)
+  const itemFonts = await page.evaluate(() => {
+    const { view } = window.__pager
+    const out = { items: 0, sized: 0, inFamily: 0, unstyled: 0 }
+    view.state.doc.descendants((node, pos) => {
+      if (node.type.name !== "listItem" || (node.attrs.fontSize == null && node.attrs.fontFamily == null)) return
+      out.items++
+      const li = view.nodeDOM(pos)
+      if (!li.style.fontSize && !li.style.fontFamily) out.unstyled++
+      const size = parseFloat(getComputedStyle(li).fontSize)
+      for (const el of li.querySelectorAll("p")) if (el.closest("li") === li && parseFloat(getComputedStyle(el).fontSize) === size && size !== 16) out.sized++
+      for (const el of li.querySelectorAll(":scope > p, :scope > h3")) if (getComputedStyle(el).fontFamily === getComputedStyle(li).fontFamily && node.attrs.fontFamily) out.inFamily++
+    })
+    return out
+  })
+  check(itemFonts.items >= 5 && itemFonts.unstyled === 0, "list items carry their own font size and family as inline style", JSON.stringify(itemFonts))
+  check(itemFonts.sized >= 5 && itemFonts.inFamily >= 4, "their paragraphs inherit the size, and their paragraphs and headings the family", JSON.stringify(itemFonts))
+  await report("formatting seed")
+  // A citation is a plain inline span, as the app renders it: it wraps with the text, and adds nothing to its lines.
+  const citationLayout = () =>
+    page.evaluate(() => {
+      const { view, layout, geometry } = window.__pager
+      const origin = view.dom.getBoundingClientRect().top
+      const starts = layout.pages.map((p) => p.start)
+      const out = { total: 0, boxed: 0, wrapped: 0, midLine: 0, inCell: 0, inItem: 0, boldLarge: 0, cut: 0, outside: 0, plain: 0, taller: 0 }
+      for (const el of view.dom.querySelectorAll(".citation")) {
+        const cs = getComputedStyle(el)
+        const block = el.closest("p, h1, h2, h3")
+        out.total++
+        if (cs.display !== "inline" || parseFloat(cs.paddingLeft) + parseFloat(cs.paddingTop) + parseFloat(cs.marginLeft) !== 0) out.boxed++
+        const rects = [...el.getClientRects()].filter((r) => r.height > 0)
+        if (rects.length > 1) out.wrapped++
+        if (rects[0].left - block.getBoundingClientRect().left > 20) out.midLine++
+        if (el.closest("td, th")) out.inCell++
+        if (el.closest("li")) out.inItem++
+        if (parseFloat(cs.fontSize) > parseFloat(getComputedStyle(block).fontSize) && parseInt(cs.fontWeight) >= 700) out.boldLarge++
+        const pages = new Set(rects.map((r) => starts.findLastIndex((s) => s <= r.top - origin + 0.5)))
+        if (pages.size > 1) out.cut++
+        const k = [...pages][0]
+        if (rects.some((r) => r.bottom - origin > starts[k] + geometry.contentH + 0.5)) out.outside++
+        // A paragraph of only plain text and citations in the block's own font: every line is the block's line height.
+        if ([...block.querySelectorAll(":not([class^=ProseMirror-])")].every((c) => c.classList.contains("citation") && getComputedStyle(c).font === getComputedStyle(block).font)) {
+          out.plain++
+          const range = document.createRange()
+          range.selectNodeContents(block)
+          const tops = new Set([...range.getClientRects()].filter((r) => r.height > 0).map((r) => Math.round(r.top)))
+          const gaps = [...block.querySelectorAll(".page-gap")].reduce((sum, g) => sum + g.getBoundingClientRect().height, 0)
+          if (Math.abs(block.getBoundingClientRect().height - gaps - tops.size * parseFloat(getComputedStyle(block).lineHeight)) > 0.5) out.taller++
+        }
+      }
+      return out
+    })
+  const cites = await citationLayout()
+  check(cites.total >= 30 && cites.boxed === 0, "every citation is a plain inline span: no padding, margin or box of its own", JSON.stringify(cites))
+  check(cites.midLine >= 4 && cites.wrapped >= 6, "citations sit mid-line, and wrap onto the next lines with the text")
+  check(cites.inCell >= 3 && cites.inItem >= 4 && cites.boldLarge >= 3, "citations in table cells and list items, and in bold at a larger size")
+  check(cites.cut === 0 && cites.outside === 0, "no citation is cut by a page edge")
+  check(cites.plain >= 3 && cites.taller === 0, "a line with a citation is as tall as a line without one")
+  const tableBoxes = await page.evaluate(() =>
+    [...document.querySelectorAll("#paper .ProseMirror > .tableWrapper")].map((w) => {
+      const [outer, inner] = [w.getBoundingClientRect(), w.querySelector("table").getBoundingClientRect()]
+      return { align: w.dataset.align, left: Math.round(inner.left - outer.left), right: Math.round(outer.right - inner.right) }
+    })
+  )
+  check(
+    tableBoxes.length === 3 && tableBoxes[0].left === 0 && Math.abs(tableBoxes[1].left - tableBoxes[1].right) <= 1 && tableBoxes[2].right === 0 && tableBoxes[2].left > 0,
+    "an aligned table sits left, centred or right in its column",
+    JSON.stringify(tableBoxes)
+  )
+  for (const preset of ["narrow", "moderate", "wide"]) {
+    await page.select(".margins-select", preset)
+    await sleep(400)
+    await report(`formatting, ${preset} margins`)
+  }
+  await page.select(".margins-select", "normal")
+  await sleep(400)
+  const fullRerun = async (label) => {
+    const live = await page.evaluate(() => JSON.stringify(window.__pager.layout.breaks))
+    await page.evaluate(() => window.__pager.view.dispatch(window.__pager.view.state.tr.setMeta(window.__pager.key, { type: "full" })))
+    await sleep(300)
+    const again = await page.evaluate(() => JSON.stringify(window.__pager.layout.breaks))
+    check(live === again, `${label}: the live layout equals a full re-run`)
+  }
+  for (const [title, value] of [["Line height", "2"], ["Space before the block", "24"], ["Space after the block", "0"], ["Line height", "1"]]) {
+    await page.focus(".ProseMirror")
+    await page.keyboard.down("Meta")
+    await page.keyboard.press("a")
+    await page.keyboard.up("Meta")
+    await page.select(`select[title="${title}"]`, value)
+    await sleep(500)
+    await report(`whole document, ${title.toLowerCase()} ${value}`)
+    await fullRerun(`${title.toLowerCase()} ${value}`)
+  }
+  // Two blocks in a cell, every block with space before and after: margins collapse between them and stay inside the cell.
+  await page.evaluate(() => {
+    const { view } = window.__pager
+    const { paragraph } = view.state.schema.nodes
+    let at = -1
+    view.state.doc.descendants((node, pos) => {
+      if (at < 0 && node.type.name === "tableCell") at = pos + 1
+    })
+    view.dispatch(view.state.tr.insert(at, paragraph.create(null, view.state.schema.text("A second block in the cell"))))
+  })
+  await page.focus(".ProseMirror")
+  await page.keyboard.down("Meta")
+  await page.keyboard.press("a")
+  await page.keyboard.up("Meta")
+  // Back to the styles' line heights: at line height 1 a list marker is taller than its item's first line and pushes it down, which no measurer models.
+  await page.select('select[title="Line height"]', "")
+  await page.select('select[title="Space after the block"]', "12")
+  await sleep(500)
+  await report("whole document, space before 24 and after 12, two blocks in a cell")
+  await fullRerun("space before 24 and after 12")
+  const landing = await page.evaluate(() => {
+    const { view, layout } = window.__pager
+    const origin = view.dom.getBoundingClientRect().top
+    const gaps = [...view.dom.querySelectorAll(".page-gap")].sort((a, b) => a.dataset.page - b.dataset.page)
+    return { gaps: gaps.length, off: gaps.filter((g, i) => Math.abs(g.getBoundingClientRect().bottom - origin - layout.pages[i + 1].start) > 0.5).length }
+  })
+  check(landing.gaps === (await page.evaluate(() => window.__pager.layout.breaks.length)) && landing.off === 0, "collapsed margins: every gap lands on its page start", JSON.stringify(landing))
+  await page.evaluate(() => {
+    const { view } = window.__pager
+    let at = -1
+    view.state.doc.descendants((node, pos) => {
+      if (at < 0 && node.type.name === "paragraph" && node.textContent.length > 300) at = pos + 150
+    })
+    const Sel = view.state.selection.constructor
+    view.dispatch(view.state.tr.setSelection(Sel.near(view.state.doc.resolve(at))))
+  })
+  await page.click(".insert-citation")
+  await page.click(".insert-variable")
+  await sleep(400)
+  await report("a citation and a template variable inserted from the toolbar")
+  await fullRerun("inserted atoms")
+  // A citation three lines long, starting on the last line of a page: the whole of it moves to the next page.
+  const edge = await page.evaluate(() => {
+    const { view, layout } = window.__pager
+    const { doc, schema } = view.state
+    for (const b of layout.breaks) {
+      const $p = doc.resolve(b.pos)
+      const at = b.pos - 30
+      const $at = doc.resolve(Math.max(at, 0))
+      if ($p.parent.type.name !== "paragraph" || $at.parent !== $p.parent || $at.textOffset === 0) continue
+      const text = "In re: The Consolidated Appeals of the Example Municipal Corporation, the Example Development Authority and Others v. The Residents' Welfare Association of Example Nagar and Others, Civil Appeal Nos. 1234-1240 of 2019, (2021) 7 SCC 456"
+      view.dispatch(view.state.tr.insert(at, schema.nodes.citation.create({ text })))
+      return { at, start: $p.start() }
+    }
+    return null
+  })
+  check(edge != null, "a paragraph split across a page edge exists to put a citation in")
+  if (edge) {
+    await sleep(500)
+    const placed = await page.evaluate(({ at, start }) => {
+      const { view, layout } = window.__pager
+      const para = view.state.doc.resolve(at).parent
+      const el = view.nodeDOM(at)
+      const lines = [...el.getClientRects()].filter((r) => r.height > 0).length
+      return { lines, breaks: layout.breaks.map((b) => b.pos).filter((pos) => pos > start && pos < start + para.content.size) }
+    }, edge)
+    check(placed.lines >= 3 && placed.breaks.length === 1 && placed.breaks[0] < edge.at, "a long citation at a page edge: the break falls on a line start before it", JSON.stringify({ ...placed, at: edge.at }))
+    const after = await citationLayout()
+    check(after.cut === 0 && after.outside === 0, "a long citation at a page edge: all of it is on the next page", JSON.stringify(after))
+    await report("a long citation at a page edge")
+    await fullRerun("long citation at a page edge")
+  }
+  // An item's font set on a list that has none: every paragraph in it, nested items included, is measured again.
+  const refonted = await page.evaluate(() => {
+    const { view } = window.__pager
+    let at = -1
+    view.state.doc.descendants((node, pos) => {
+      if (at < 0 && node.type.name === "listItem" && node.attrs.fontSize == null && node.attrs.fontFamily == null && node.childCount > 1 && node.textContent.length > 400) at = pos
+    })
+    if (at < 0) return null
+    const before = JSON.stringify(window.__pager.layout.breaks)
+    view.dispatch(view.state.tr.setNodeMarkup(at, undefined, { fontSize: 21, fontFamily: '"Courier New", Courier, monospace' }))
+    return { at, before }
+  })
+  check(refonted != null, "a list item without a font of its own exists to set one on")
+  if (refonted) {
+    await sleep(500)
+    const after = await page.evaluate(() => JSON.stringify(window.__pager.layout.breaks))
+    check(after !== refonted.before, "setting an item's font moves the breaks")
+    await report("an item's font size and family set on an existing item")
+    await fullRerun("item font set")
+    await page.evaluate((at) => window.__pager.view.dispatch(window.__pager.view.state.tr.setNodeMarkup(at, undefined, { fontSize: null, fontFamily: null })), refonted.at)
+    await sleep(500)
+    const restored = await page.evaluate(() => JSON.stringify(window.__pager.layout.breaks))
+    check(restored === refonted.before, "clearing it restores the breaks")
+    await report("the item's font cleared")
+  }
+
+  console.log("— Merged cells: rows joined by a merged cell move as one group")
+  await open("?lang=merged")
+  const mergedState = () =>
+    page.evaluate(() => {
+      const { view, layout } = window.__pager
+      const origin = view.dom.getBoundingClientRect().top
+      const gaps = [...view.dom.querySelectorAll(".page-gap")].sort((a, b) => a.dataset.page - b.dataset.page)
+      const tops = gaps.map((g) => g.getBoundingClientRect().top)
+      const cells = [...view.dom.querySelectorAll("td[rowspan], th[rowspan]")].filter((c) => c.rowSpan > 1)
+      const crossed = cells.filter((c) => {
+        const r = c.getBoundingClientRect()
+        return tops.some((t) => t > r.top + 0.5 && t < r.bottom - 0.5)
+      }).length
+      const landing = gaps.filter((g, i) => Math.abs(g.getBoundingClientRect().bottom - origin - layout.pages[i + 1].start) > 0.5).length
+      let units = 0
+      view.state.doc.descendants((node) => {
+        if (node.isTextblock) units++
+        return node.type.name !== "table"
+      })
+      const result = window.__pager.compareWithDom()
+      // The groups Pretext declined, counted under the heading above their table.
+      const declined = {}
+      for (const pos of result.declined) {
+        let title = ""
+        view.state.doc.forEach((node, offset) => {
+          if (offset < pos && node.type.name === "heading") title = node.textContent
+        })
+        const key = view.state.doc.resolve(pos).parent.type.name === "table" ? title : "outside a table"
+        declined[key] = (declined[key] ?? 0) + 1
+      }
+      return { declined, spans: cells.length, rowGaps: gaps.filter((g) => g.tagName === "TR").length, crossed, landing, gaps: gaps.length, pretext: result.compared, rows: result.rows.length, units }
+    })
+  let merged = await mergedState()
+  check(merged.spans >= 20, "the seed holds cells merged across rows", `${merged.spans}`)
+  check(merged.pretext === merged.units + merged.rows, "Pretext answers every block outside the tables", `${merged.pretext} of ${merged.units + merged.rows}`)
+  const declinedGroups = { "One merged cell inside another": 1, "Overlapping merged cells": 3 }
+  check(JSON.stringify(merged.declined) === JSON.stringify(declinedGroups), `Pretext answers ${merged.rows} groups of rows and declines only the nested and the overlapping ones`, JSON.stringify(merged.declined))
+  check(merged.rowGaps > 0, "pages break inside tables with merged cells", `${merged.rowGaps} of ${merged.gaps} gaps`)
+  check(merged.crossed === 0, "no page break crosses a merged cell", `${merged.crossed}`)
+  check(merged.landing === 0, "every gap lands on its page start", `${merged.landing}`)
+  await report("merged-cells seed")
+  for (const preset of ["narrow", "moderate", "wide", "normal"]) {
+    await page.select(".margins-select", preset)
+    await sleep(400)
+    await report(`merged cells, ${preset} margins`)
+    merged = await mergedState()
+    check(merged.crossed === 0 && merged.landing === 0, `${preset} margins: no break crosses a merged cell, gaps land`, `${merged.crossed} / ${merged.landing}`)
+  }
+  await fullRerun("merged cells")
+  // Merge the two rows on either side of a break: the break has to move off them.
+  const before = merged.spans
+  const joined = await page.evaluate(() => {
+    const { view, layout } = window.__pager
+    for (const b of layout.breaks) {
+      const $p = view.state.doc.resolve(b.pos)
+      if ($p.parent.type.name !== "table" || !$p.nodeBefore || !$p.nodeAfter) continue
+      const upper = b.pos - 1 - $p.nodeBefore.lastChild.nodeSize
+      const lower = b.pos + $p.nodeAfter.nodeSize - 1 - $p.nodeAfter.lastChild.nodeSize
+      const plain = (pos) => view.state.doc.nodeAt(pos).attrs.rowspan === 1 && view.state.doc.nodeAt(pos).attrs.colspan === 1
+      if (!plain(upper) || !plain(lower)) continue
+      if (Math.abs(view.nodeDOM(upper).getBoundingClientRect().left - view.nodeDOM(lower).getBoundingClientRect().left) > 0.5) continue
+      window.__mergeAt = { upper, lower }
+      return true
+    }
+    return false
+  })
+  check(joined, "a break between two plain rows exists to merge across")
+  if (joined) {
+    await page.evaluate(() => {
+      const { view } = window.__pager
+      const { upper, lower } = window.__mergeAt
+      const Selection = Object.getPrototypeOf(view.state.selection.constructor)
+      view.dispatch(view.state.tr.setSelection(Selection.fromJSON(view.state.doc, { type: "cell", anchor: upper, head: lower })))
+    })
+    await page.click(".merge-cells")
+    await sleep(500)
+    merged = await mergedState()
+    check(merged.spans === before + 1, "merging two cells from the toolbar adds a merged cell", `${before} → ${merged.spans}`)
+    check(merged.crossed === 0 && merged.landing === 0, "after the merge no break crosses a merged cell, gaps land", `${merged.crossed} / ${merged.landing}`)
+    await report("after merging across a break")
+    await fullRerun("merged across a break")
+    await page.click(".split-cell")
+    await sleep(500)
+    merged = await mergedState()
+    check(merged.spans === before, "splitting the cell restores the rows", `${merged.spans}`)
+    await report("after splitting the cell")
+    await fullRerun("split again")
+  }
+  await open("?lang=list")
 
   const deepSplit = await page.evaluate(() => {
     const { view, layout } = window.__pager
@@ -678,7 +1033,7 @@ try {
 
   console.log("— print preview of the nested lists")
   await open("?lang=list")
-  await page.$eval(".preview-c", (el) => el.click())
+  await page.$eval(".print-preview", (el) => el.click())
   await page.waitForSelector("#print-modal:not(.pm-loading)")
   const printedList = await page.evaluate(async () => {
     const { view, layout } = window.__pager

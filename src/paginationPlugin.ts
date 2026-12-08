@@ -12,7 +12,7 @@ import type { Transaction, EditorState } from "prosemirror-state"
 import { Decoration, DecorationSet } from "prosemirror-view"
 import type { EditorView } from "prosemirror-view"
 import { startMeter, stopMeter } from "./apiMeter"
-import { applyGeometry, emptyLayout, geometryOf, makeGapDOM, paintSheets, setGapColspan, setGapVar } from "./layout"
+import { applyGeometry, emptyLayout, geometryOf, makeGapDOM, paintSheets, setGapColspan, setGapPush } from "./layout"
 import { breakSite } from "./units"
 import type { Layout } from "./layout"
 import { domMeasurer, pretextMeasurer } from "./measurers"
@@ -96,7 +96,7 @@ export function paginationPlugin(
   const rowPool = new Map<number, HTMLElement>()
   let audit: ReflowAudit | null = null
 
-  const takeFromPool = (i: number, { inset, columns }: { inset: number; columns: number }) => {
+  const takeFromPool = (i: number, columns: number) => {
     const kind = columns > 0 ? rowPool : pool
     let el = kind.get(i)
     if (!el) {
@@ -110,7 +110,6 @@ export function paginationPlugin(
       el.remove()
     }
     if (columns > 0) setGapColspan(el, columns)
-    setGapVar(el, "--inset", inset)
     return el
   }
 
@@ -128,10 +127,8 @@ export function paginationPlugin(
 
       apply(tr: Transaction, prev: PaginationState): PaginationState {
         const full = tr.getMeta(paginationKey) as FullMeta | undefined
-        // A doc attr step maps no positions, yet new margins or a new base font change every block.
-        const docAttrsChanged =
-          tr.docChanged &&
-          (tr.before.attrs.margins !== tr.doc.attrs.margins || tr.before.attrs.font !== tr.doc.attrs.font)
+        // A doc attr step maps no positions, yet new margins, a page-number band or a new base font change every block.
+        const docAttrsChanged = tr.docChanged && ["margins", "font", "pageNumber"].some((a) => tr.before.attrs[a] !== tr.doc.attrs[a])
         if (full?.type === "full" || docAttrsChanged) {
           return {
             ...prev,
@@ -149,7 +146,7 @@ export function paginationPlugin(
         if (meta && meta.type === "layout") {
           const widgets = meta.layout.breaks.map((b, i) => {
             const site = breakSite(tr.doc, b.pos)
-            return Decoration.widget(b.pos, () => takeFromPool(i, site), {
+            return Decoration.widget(b.pos, () => takeFromPool(i, site.columns), {
               key: site.columns > 0 ? `page-gap-row-${i}-${site.columns}` : `page-gap-${i}-${site.inset}`,
               side: -1,
               marks: [],
@@ -216,12 +213,20 @@ export function paginationPlugin(
         stopMeter()
         const { layout } = result
 
+        const was = paginationKey.getState(view.state)!.decos.find().map((d) => d.from).sort((a, b) => a - b)
         reflowAudit.begin()
         const t2 = performance.now()
         const applyCalls = startMeter()
         paintSheets(stack, layout)
         view.dispatch(view.state.tr.setMeta(paginationKey, { type: "layout", layout } satisfies LayoutMeta))
-        for (const p of [pool, rowPool]) layout.breaks.forEach((b, i) => p.has(i) && setGapVar(p.get(i)!, "--push", b.remaining))
+        for (const p of [pool, rowPool]) {
+          layout.breaks.forEach((b, i) => {
+            const el = p.get(i)
+            if (!el) return
+            setGapPush(el, b.remaining)
+            if (was[i] !== b.pos) reflowAudit.moved(el)
+          })
+        }
         stopMeter()
         const { ops, counts } = reflowAudit.end()
         const t3 = performance.now()
